@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::notch::eye_state::EyePose;
+use crate::notch::eye_state::{AiNotchState, EyePose};
 use crate::notch::media::ArtworkPixels;
 use crate::notch::ui::{
     build_buttons, truncate, ButtonIcon, NotchTab, PanelViewData, UiButton, EXPANDED_WIDTH_DIP,
@@ -112,6 +112,8 @@ pub struct NotchRenderer {
     sclera_brush: ID2D1SolidColorBrush,
     pupil_brush: ID2D1SolidColorBrush,
     catchlight_brush: ID2D1SolidColorBrush,
+    cyan_brush: ID2D1SolidColorBrush,
+    amber_brush: ID2D1SolidColorBrush,
     surface: Option<DibSurface>,
     cached_art: Option<(u64, ID2D1Bitmap)>,
 }
@@ -166,6 +168,8 @@ impl NotchRenderer {
                 sclera_brush: make_brush(0.96, 0.96, 0.96, 1.0)?,
                 pupil_brush: make_brush(0.03, 0.03, 0.03, 1.0)?,
                 catchlight_brush: make_brush(1.0, 1.0, 1.0, 0.94)?,
+                cyan_brush: make_brush(0.22, 0.78, 0.98, 1.0)?,
+                amber_brush: make_brush(0.96, 0.66, 0.22, 1.0)?,
                 rt,
                 surface: None,
                 cached_art: None,
@@ -239,6 +243,8 @@ impl NotchRenderer {
                     self.draw_collapsed_volume(w, h, scale, collapsed_alpha, vol)?;
                 } else if panel_data.timer_active {
                     self.draw_collapsed_timer(w, h, scale, collapsed_alpha, panel_data)?;
+                } else if matches!(panel_data.ai_state, AiNotchState::Thinking) {
+                    self.draw_collapsed_ai_thinking(w, h, scale, collapsed_alpha, anim_secs)?;
                 } else {
                     self.sclera_brush.SetOpacity(collapsed_alpha);
                     self.pupil_brush.SetOpacity(collapsed_alpha);
@@ -267,6 +273,14 @@ impl NotchRenderer {
                         pose.right_open,
                         pose,
                         scale,
+                    );
+                    self.draw_collapsed_ai_accent(
+                        w,
+                        h,
+                        scale,
+                        collapsed_alpha,
+                        anim_secs,
+                        panel_data.ai_state,
                     );
                 }
             }
@@ -694,6 +708,20 @@ impl NotchRenderer {
                     data.timer_progress,
                 );
             }
+            NotchTab::Ai => {
+                self.draw_text(
+                    "Neo Voice Assistant",
+                    &title_fmt,
+                    (24.0 * scale, 50.0 * scale, 320.0 * scale, 72.0 * scale),
+                    &self.text_brush,
+                );
+                self.draw_text(
+                    data.ai_status,
+                    &title_fmt,
+                    (24.0 * scale, 74.0 * scale, 320.0 * scale, 98.0 * scale),
+                    &self.muted_brush,
+                );
+            }
         }
 
         let buttons = build_buttons(data);
@@ -1057,6 +1085,96 @@ impl NotchRenderer {
         self.rt
             .DrawGeometry(&geom, &self.sclera_brush, 3.2 * scale, &self.round_stroke);
         Ok(())
+    }
+
+    unsafe fn draw_collapsed_ai_thinking(
+        &self,
+        w: f32,
+        h: f32,
+        scale: f32,
+        alpha: f32,
+        anim_secs: f32,
+    ) -> Result<()> {
+        let cx = w * 0.5;
+        let cy = h * 0.50;
+        let spacing = 14.0 * scale;
+        for i in 0..3 {
+            let phase = anim_secs * 5.0 - (i as f32) * 0.9;
+            let pulse = (phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let r = (2.8 + pulse * 2.0) * scale;
+            self.cyan_brush.SetOpacity(alpha * (0.35 + pulse * 0.65));
+            let dot = D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx + ((i as f32) - 1.0) * spacing,
+                    y: cy - pulse * 1.5 * scale,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            self.rt.FillEllipse(&dot, &self.cyan_brush);
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_collapsed_ai_accent(
+        &self,
+        w: f32,
+        h: f32,
+        scale: f32,
+        alpha: f32,
+        anim_secs: f32,
+        state: AiNotchState,
+    ) {
+        match state {
+            AiNotchState::Listening { level } => {
+                self.cyan_brush.SetOpacity(alpha * 0.92);
+                let cy = h * 0.5;
+                let norm_lvl = level.clamp(0.08, 1.0);
+                let bar_w = 2.4 * scale;
+                let offsets = [-56.0_f32, -49.0, 49.0, 56.0];
+                for (idx, off_x) in offsets.iter().enumerate() {
+                    let wave = ((anim_secs * 9.0 + idx as f32 * 1.3).sin() * 0.5 + 0.5) * norm_lvl;
+                    let half_h = (3.0 + wave * 7.5) * scale;
+                    let x = w * 0.5 + (*off_x) * scale;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x - bar_w * 0.5,
+                            top: cy - half_h,
+                            right: x + bar_w * 0.5,
+                            bottom: cy + half_h,
+                        },
+                        radiusX: bar_w * 0.5,
+                        radiusY: bar_w * 0.5,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &self.cyan_brush);
+                }
+            }
+            AiNotchState::Armed => {
+                self.cyan_brush.SetOpacity(alpha * 0.85);
+                let dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: w * 0.5 + 52.0 * scale,
+                        y: h * 0.5,
+                    },
+                    radiusX: 2.8 * scale,
+                    radiusY: 2.8 * scale,
+                };
+                self.rt.FillEllipse(&dot, &self.cyan_brush);
+            }
+            AiNotchState::WaitingConfirm => {
+                self.amber_brush.SetOpacity(alpha * 0.95);
+                let dot = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: w * 0.5 + 52.0 * scale,
+                        y: h * 0.5,
+                    },
+                    radiusX: 3.4 * scale,
+                    radiusY: 3.4 * scale,
+                };
+                self.rt.FillEllipse(&dot, &self.amber_brush);
+            }
+            AiNotchState::Idle | AiNotchState::Acting | AiNotchState::Speaking | AiNotchState::Thinking => {}
+        }
     }
 }
 

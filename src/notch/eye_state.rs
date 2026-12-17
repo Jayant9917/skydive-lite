@@ -7,6 +7,24 @@ pub const NOTCH_WIDTH_DIP: f32 = 200.0;
 pub const NOTCH_HEIGHT_DIP: f32 = 34.0;
 pub const NOTCH_BOTTOM_RADIUS_DIP: f32 = 15.0;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub enum AiNotchState {
+    Idle,
+    Armed,
+    Listening { level: f32 },
+    Thinking,
+    Acting,
+    WaitingConfirm,
+    Speaking,
+}
+
+impl Default for AiNotchState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
 const IDLE_THRESHOLD: Duration = Duration::from_secs(3);
 const SLEEPY_IDLE_MS: u32 = 25_000;
 const MOVE_EPSILON_PX: i32 = 2;

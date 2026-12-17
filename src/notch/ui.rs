@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use crate::notch::eye_state::{NOTCH_BOTTOM_RADIUS_DIP, NOTCH_HEIGHT_DIP, NOTCH_WIDTH_DIP};
+use crate::notch::eye_state::{
+    AiNotchState, NOTCH_BOTTOM_RADIUS_DIP, NOTCH_HEIGHT_DIP, NOTCH_WIDTH_DIP,
+};
 use crate::notch::media::MediaSnapshot;
 use crate::notch::timer::TimerMode;
 use crate::system::volume::VolumeOverlay;
@@ -16,6 +18,7 @@ const HOVER_CLOSE_GRACE: Duration = Duration::from_millis(300);
 pub enum NotchTab {
     Media,
     Timer,
+    Ai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,10 @@ pub enum UiAction {
     TimerSetMode(TimerMode),
     TimerToggleRun,
     TimerReset,
+    AiAsk,
+    AiToggleProvider,
+    AiSetKey,
+    AiStop,
 }
 
 #[derive(Debug, Clone)]
@@ -122,17 +129,21 @@ pub struct PanelViewData<'a> {
     pub timer_active: bool,
     pub timer_progress: f32,
     pub volume_overlay: Option<VolumeOverlay>,
+    pub ai_state: AiNotchState,
+    pub ai_status: &'a str,
+    pub ai_provider_label: &'a str,
 }
 
 pub fn build_buttons(data: &PanelViewData<'_>) -> Vec<UiButton> {
     let mut buttons = Vec::with_capacity(8);
 
-    // 2 centered tabs between 12h clock (left) and battery (right).
-    let tab_specs: [(NotchTab, &str, f32); 2] = [
-        (NotchTab::Media, "Media", 52.0),
-        (NotchTab::Timer, "Timer", 52.0),
+    // 3 centered tabs between 12h clock (left) and battery (right).
+    let tab_specs: [(NotchTab, &str, f32); 3] = [
+        (NotchTab::Media, "Media", 48.0),
+        (NotchTab::Timer, "Timer", 48.0),
+        (NotchTab::Ai, "Neo", 40.0),
     ];
-    let total_w = 52.0 + 6.0 + 52.0;
+    let total_w = 48.0 + 6.0 + 48.0 + 6.0 + 40.0;
     let mut tab_x = (EXPANDED_WIDTH_DIP - total_w) * 0.5;
     for (tab, label, w) in tab_specs {
         buttons.push(UiButton {
@@ -239,6 +250,58 @@ pub fn build_buttons(data: &PanelViewData<'_>) -> Vec<UiButton> {
                 radius: 13.0,
             });
         }
+        NotchTab::Ai => {
+            let ask_w = 74.0;
+            let prov_w = 84.0;
+            let key_w = 56.0;
+            let stop_w = 54.0;
+            let gap = 6.0;
+            let total = ask_w + prov_w + key_w + stop_w + gap * 3.0;
+            let mut ax = (EXPANDED_WIDTH_DIP - total) * 0.5;
+            buttons.push(UiButton {
+                rect: (ax, 112.0, ax + ask_w, 140.0),
+                label: "Ask Neo".into(),
+                icon: ButtonIcon::None,
+                action: UiAction::AiAsk,
+                active: false,
+                accent: true,
+                borderless: false,
+                radius: 14.0,
+            });
+            ax += ask_w + gap;
+            buttons.push(UiButton {
+                rect: (ax, 112.0, ax + prov_w, 140.0),
+                label: data.ai_provider_label.into(),
+                icon: ButtonIcon::None,
+                action: UiAction::AiToggleProvider,
+                active: false,
+                accent: false,
+                borderless: true,
+                radius: 14.0,
+            });
+            ax += prov_w + gap;
+            buttons.push(UiButton {
+                rect: (ax, 112.0, ax + key_w, 140.0),
+                label: "Key".into(),
+                icon: ButtonIcon::None,
+                action: UiAction::AiSetKey,
+                active: false,
+                accent: false,
+                borderless: true,
+                radius: 14.0,
+            });
+            ax += key_w + gap;
+            buttons.push(UiButton {
+                rect: (ax, 112.0, ax + stop_w, 140.0),
+                label: "Stop".into(),
+                icon: ButtonIcon::None,
+                action: UiAction::AiStop,
+                active: !matches!(data.ai_state, AiNotchState::Idle),
+                accent: false,
+                borderless: true,
+                radius: 14.0,
+            });
+        }
     }
 
     buttons
@@ -306,14 +369,17 @@ mod tests {
             timer_active: false,
             timer_progress: 0.0,
             volume_overlay: None,
+            ai_state: AiNotchState::Idle,
+            ai_status: "Ready",
+            ai_provider_label: "Groq",
         };
         let buttons = build_buttons(&data);
         assert_eq!(
-            hit_test_buttons(&buttons, 140.0, 18.0),
+            hit_test_buttons(&buttons, 120.0, 18.0),
             Some(UiAction::SelectTab(NotchTab::Media))
         );
         assert_eq!(
-            hit_test_buttons(&buttons, 200.0, 18.0),
+            hit_test_buttons(&buttons, 175.0, 18.0),
             Some(UiAction::SelectTab(NotchTab::Timer))
         );
         assert_eq!(

@@ -10,29 +10,44 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, SetWindowDisplayAffinity, ShowWindow, GWLP_USERDATA,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
+use crate::ai::agent::{is_local_stop_command, AgentCoordinator, AgentUiEvent};
+use crate::ai::speech::{
+    contains_wake_word, is_sleep_command, SpeechUiEvent, VoiceController,
+};
+use crate::ai::tools::ToolEvent;
+use crate::ai::widget::{
+    register_owner_hwnd, take_submitted_api_key, take_submitted_prompt, WidgetAnchor, WidgetKind,
+    WidgetManager, WidgetSpec, WM_AI_CONFIRM_DECISION, WM_AI_SAVE_KEY, WM_AI_STOP_REQUESTED,
+    WM_AI_SUBMIT_PROMPT,
+};
 use crate::dock::taskbar::restore_taskbar;
 use crate::dock::window::{
     query_dock_state, WM_DOCK_RESTORE_TASKBAR, WM_DOCK_TOGGLE_AUTOHIDE, WM_DOCK_TOGGLE_GENIE,
     WM_DOCK_TOGGLE_REPLACE, WM_DOCK_TOGGLE_VISIBLE,
 };
-use crate::notch::eye_state::{EyeState, NOTCH_HEIGHT_DIP, NOTCH_WIDTH_DIP};
+use crate::notch::eye_state::{AiNotchState, EyeState, NOTCH_HEIGHT_DIP, NOTCH_WIDTH_DIP};
 use crate::notch::media::{MediaCommand, MediaController, MediaSnapshot};
 use crate::notch::renderer::NotchRenderer;
 use crate::notch::timer::TimerState;
 use crate::notch::ui::{
     build_buttons, hit_test_buttons, ExpandedPanelState, PanelViewData, UiAction,
 };
+use crate::system::ai_config::{AiConfig, ProviderPreset, SecretKey};
 use crate::system::autostart;
 use crate::system::context::ContextDetector;
 use crate::system::tray::{
@@ -44,6 +59,9 @@ use crate::system::volume::{VolumeMonitor, VolumeOverlay};
 
 const FRAME_TIMER_ID: usize = 1;
 const FRAME_INTERVAL_MS: u32 = 16; // ~60 fps
+const HOTKEY_AI_TRIGGER: i32 = 1;
+const WM_AI_AGENT_EVENT: u32 = WM_APP + 24;
+const WM_AI_SPEECH_EVENT: u32 = WM_APP + 25;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MonitorMetrics {
@@ -83,6 +101,13 @@ struct AppWindow {
     last_battery: String,
     last_hover_dip: Option<(f32, f32)>,
     last_volume_overlay: Option<VolumeOverlay>,
+    ai_config: AiConfig,
+    ai_state: AiNotchState,
+    ai_status: String,
+    widgets: WidgetManager,
+    agent: AgentCoordinator,
+    voice: VoiceController,
+    direct_listen_until: Option<std::time::Instant>,
 }
 
 impl AppWindow {
@@ -254,8 +279,12 @@ impl AppWindow {
         let media_bars_animating = self.panel.expand_t > 0.45
             && self.panel.active_tab == crate::notch::ui::NotchTab::Media
             && self.last_media.playing;
+        let ai_animating = matches!(
+            self.ai_state,
+            AiNotchState::Listening { .. } | AiNotchState::Thinking | AiNotchState::WaitingConfirm
+        );
 
-        if !(self.ui_dirty || eyes_changed || expand_changed || media_bars_animating) {
+        if !(self.ui_dirty || eyes_changed || expand_changed || media_bars_animating || ai_animating) {
             return;
         }
         self.ui_dirty = false;
@@ -273,6 +302,9 @@ impl AppWindow {
             timer_active: self.timer.active,
             timer_progress: self.timer.progress(),
             volume_overlay,
+            ai_state: self.ai_state,
+            ai_status: &self.ai_status,
+            ai_provider_label: self.ai_config.provider.label(),
         };
 
         let anim_secs = now.saturating_duration_since(self.started_at).as_secs_f32();
@@ -317,6 +349,9 @@ impl AppWindow {
                 timer_active: self.timer.active,
                 timer_progress: self.timer.progress(),
                 volume_overlay: self.last_volume_overlay,
+                ai_state: self.ai_state,
+                ai_status: &self.ai_status,
+                ai_provider_label: self.ai_config.provider.label(),
             };
             let buttons = build_buttons(&view_data);
             hit_test_buttons(&buttons, x_dip, y_dip)
@@ -343,6 +378,285 @@ impl AppWindow {
             UiAction::TimerReset => {
                 self.timer.reset();
                 self.state.invalidate();
+            }
+            UiAction::AiAsk => self.open_ai_prompt(),
+            UiAction::AiToggleProvider => {
+                let next = match self.ai_config.provider {
+                    ProviderPreset::Groq => ProviderPreset::OpenRouter,
+                    ProviderPreset::OpenRouter | ProviderPreset::Custom => ProviderPreset::Groq,
+                };
+                self.ai_config.apply_provider_preset(next);
+                let _ = self.ai_config.save();
+                self.voice.update_config(self.ai_config.clone());
+                self.ai_status = format!("Provider: {}", next.label());
+                self.ui_dirty = true;
+            }
+            UiAction::AiSetKey => self.open_api_key_setup(),
+            UiAction::AiStop => {
+                self.voice.stop_all();
+                self.direct_listen_until = None;
+                self.agent.set_keep_cursor_visible(false);
+                self.agent.request_stop();
+                self.agent.session_active_cursor_sync(false);
+                self.ai_state = AiNotchState::Idle;
+                self.ai_status = "Stopped".to_string();
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    fn open_api_key_setup(&mut self) {
+        self.widgets.upsert(WidgetSpec {
+            id: "setup".to_string(),
+            title: "Neo Setup — API Key".to_string(),
+            text: "Paste your Groq (gsk_...) or OpenRouter (sk-or-...) key below (DPAPI encrypted)."
+                .to_string(),
+            kind: WidgetKind::SetupKey,
+            anchor: WidgetAnchor::Notch,
+            font_size: 13.0,
+            pinned: true,
+        });
+    }
+
+    fn open_ai_prompt(&mut self) {
+        if !self.ai_config.has_any_key() {
+            eprintln!("[Neo] No API key configured; opening key setup widget.");
+            self.open_api_key_setup();
+            return;
+        }
+        if !self.voice.is_session_active() {
+            self.agent.clear_history();
+        }
+        self.direct_listen_until = Some(Instant::now() + std::time::Duration::from_secs(30));
+        self.ai_state = AiNotchState::Armed;
+        self.ai_status = "Armed — speak now...".to_string();
+        self.ui_dirty = true;
+        self.agent.set_keep_cursor_visible(true);
+        self.agent.session_active_cursor_sync(true);
+        eprintln!(
+            "[Neo] Session activated | provider={} speech={} reply={} groq_key={} openrouter_key={}",
+            self.ai_config.provider.label(),
+            self.ai_config.speech_language,
+            self.ai_config.reply_language,
+            !self.ai_config.resolve_groq_key().is_empty(),
+            !self.ai_config.resolve_openrouter_key().is_empty(),
+        );
+        self.voice.ensure_continuous_session(
+            self.hwnd,
+            WM_AI_SPEECH_EVENT,
+            self.ai_config.clone(),
+        );
+    }
+
+    fn process_speech_events(&mut self) {
+        for ev in self.voice.drain_events() {
+            match ev {
+                SpeechUiEvent::ListeningStarted => {
+                    if !self.agent.is_running() {
+                        self.ai_state = AiNotchState::Listening { level: 0.22 };
+                        self.ai_status = "Listening...".to_string();
+                        self.ui_dirty = true;
+                    }
+                }
+                SpeechUiEvent::Level(level) => {
+                    if !self.agent.is_running() {
+                        self.ai_state = AiNotchState::Listening { level };
+                        self.ui_dirty = true;
+                    }
+                }
+                SpeechUiEvent::ListeningEnded => {
+                    if !self.agent.is_running() {
+                        self.ai_state = if self.voice.is_session_active() {
+                            AiNotchState::Armed
+                        } else {
+                            AiNotchState::Idle
+                        };
+                        self.ui_dirty = true;
+                    }
+                }
+                SpeechUiEvent::Transcript(text) => {
+                    if is_sleep_command(&text) {
+                        self.voice.stop_all();
+                        self.direct_listen_until = None;
+                        self.agent.set_keep_cursor_visible(false);
+                        self.agent.request_stop();
+                        self.agent.clear_history();
+                        self.agent.session_active_cursor_sync(false);
+                        self.ai_state = AiNotchState::Idle;
+                        self.ai_status = "Neo paused (Ctrl+Space to resume)".to_string();
+                        self.widgets.close("prompt");
+                        self.ui_dirty = true;
+                        continue;
+                    }
+                    if is_local_stop_command(&text) {
+                        self.agent.request_stop();
+                        self.ai_state = AiNotchState::Armed;
+                        self.ai_status = "Task stopped (still listening for 'Neo')".to_string();
+                        self.ui_dirty = true;
+                        continue;
+                    }
+
+                    let has_wake = contains_wake_word(&text, &self.ai_config.wake_words);
+                    if self.agent.is_running() {
+                        if has_wake {
+                            eprintln!("[Neo][User] (Mid-task steer) \"{text}\"");
+                            self.ai_status = format!("Steering: {text}");
+                            self.agent.steer_mid_task(text);
+                            self.ui_dirty = true;
+                        } else {
+                            eprintln!("[Neo][Speech] Heard while busy (say 'Neo ...' to steer): \"{text}\"");
+                        }
+                        continue;
+                    }
+
+                    let in_direct_window = self
+                        .direct_listen_until
+                        .map(|t| Instant::now() < t)
+                        .unwrap_or(false);
+                    if has_wake || in_direct_window {
+                        eprintln!(
+                            "[Neo][User] \"{text}\" (wake={has_wake}, direct={in_direct_window})"
+                        );
+                        self.direct_listen_until =
+                            Some(Instant::now() + std::time::Duration::from_secs(30));
+                        self.ai_status = format!("Heard: {text}");
+                        self.dispatch_text_prompt(text);
+                    } else {
+                        eprintln!(
+                            "[Neo][Speech] Ignored (direct window expired — start with 'Neo ...' or press Ctrl+Space): \"{text}\""
+                        );
+                    }
+                }
+                SpeechUiEvent::Error(msg) => {
+                    if !self.agent.is_running() {
+                        self.ai_state = if self.voice.is_session_active() {
+                            AiNotchState::Armed
+                        } else {
+                            AiNotchState::Idle
+                        };
+                    }
+                    self.ai_status = msg;
+                    self.ui_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn dispatch_text_prompt(&mut self, prompt: String) {
+        if !self.ai_config.has_any_key() {
+            self.open_api_key_setup();
+            return;
+        }
+        self.widgets.close("prompt");
+        self.agent.run_command(
+            self.hwnd,
+            WM_AI_AGENT_EVENT,
+            self.ai_config.clone(),
+            prompt,
+        );
+    }
+
+    fn process_agent_events(&mut self) {
+        for ev in self.agent.drain_events() {
+            match ev {
+                AgentUiEvent::NotchState(st, label) => {
+                    if st == AiNotchState::Idle && self.voice.is_session_active() {
+                        self.ai_state = AiNotchState::Armed;
+                        self.ai_status = "Listening for 'Neo'...".to_string();
+                    } else {
+                        self.ai_state = st;
+                        self.ai_status = label;
+                    }
+                    self.ui_dirty = true;
+                }
+                AgentUiEvent::CaptureExcluded(excluded) => {
+                    let affinity = if excluded {
+                        WDA_EXCLUDEFROMCAPTURE
+                    } else {
+                        WDA_NONE
+                    };
+                    unsafe {
+                        let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
+                        if let Some(dock) = self.dock_hwnd {
+                            let _ = SetWindowDisplayAffinity(dock, affinity);
+                        }
+                    }
+                    self.widgets.set_capture_excluded(excluded);
+                }
+                AgentUiEvent::Tool(te) => match te {
+                    ToolEvent::UpsertWidget(spec) => self.widgets.upsert(spec),
+                    ToolEvent::UpdateWidget {
+                        id,
+                        text,
+                        font_size,
+                        anchor,
+                        close,
+                    } => {
+                        let _ = self.widgets.update_existing(&id, text, font_size, anchor, close);
+                    }
+                    ToolEvent::ClearWidgets => self.widgets.clear_all(),
+                    ToolEvent::SetClickThrough(on) => self.widgets.set_click_through(on),
+                    ToolEvent::RequestConfirm(reason) => {
+                        self.widgets.upsert(WidgetSpec {
+                            id: "confirm".to_string(),
+                            title: "Neo — Confirm Action".to_string(),
+                            text: reason,
+                            kind: WidgetKind::ConfirmGate,
+                            anchor: WidgetAnchor::Notch,
+                            font_size: 13.5,
+                            pinned: true,
+                        });
+                    }
+                },
+                AgentUiEvent::SwitchSpeechLanguage {
+                    speech_lang,
+                    reply_lang,
+                } => {
+                    self.ai_config.speech_language = speech_lang.to_string();
+                    self.ai_config.reply_language = reply_lang.to_string();
+                    let _ = self.ai_config.save();
+                    self.voice.update_config(self.ai_config.clone());
+                    self.ai_status = format!("Language: {reply_lang}");
+                    self.ui_dirty = true;
+                }
+                AgentUiEvent::SwitchProvider(preset) => {
+                    self.ai_config.apply_provider_preset(preset);
+                    let _ = self.ai_config.save();
+                    self.voice.update_config(self.ai_config.clone());
+                    self.ai_status = format!("Provider: {}", preset.label());
+                    self.ui_dirty = true;
+                }
+                AgentUiEvent::AdjustReplyFont(delta) => {
+                    self.ai_config.default_font_size =
+                        (self.ai_config.default_font_size + delta).clamp(11.0, 28.0);
+                    let _ = self.ai_config.save();
+                    if !self.widgets.update_existing(
+                        "reply",
+                        None,
+                        Some(self.ai_config.default_font_size),
+                        None,
+                        false,
+                    ) {
+                        self.widgets.upsert(WidgetSpec {
+                            id: "reply".to_string(),
+                            title: "Neo".to_string(),
+                            text: format!("Text size set to {:.0}px.", self.ai_config.default_font_size),
+                            kind: WidgetKind::Reply,
+                            anchor: WidgetAnchor::Auto,
+                            font_size: self.ai_config.default_font_size,
+                            pinned: false,
+                        });
+                    }
+                }
+                AgentUiEvent::Finished => {
+                    if self.voice.is_session_active() {
+                        self.direct_listen_until =
+                            Some(Instant::now() + std::time::Duration::from_secs(30));
+                        self.ai_state = AiNotchState::Armed;
+                        self.ai_status = "Listening for 'Neo'...".to_string();
+                    }
+                    self.ui_dirty = true;
+                }
             }
         }
     }
@@ -392,6 +706,14 @@ pub fn create_and_show_notch() -> Result<HWND> {
         let monitor = query_primary_monitor(hwnd);
         let placement = compute_placement_for_dip(monitor, NOTCH_WIDTH_DIP, NOTCH_HEIGHT_DIP);
 
+        let ai_config = AiConfig::load_or_default();
+        register_owner_hwnd(hwnd);
+        if RegisterHotKey(hwnd, HOTKEY_AI_TRIGGER, MOD_CONTROL, VK_SPACE.0 as u32).is_err() {
+            eprintln!("[Neo] Warning: RegisterHotKey(Ctrl+Space) failed (already in use by another app). Use Notch -> Neo -> Ask Neo.");
+        } else {
+            eprintln!("[Neo] Ready. Press Ctrl+Space (or Notch -> Neo -> Ask Neo) to start voice listening.");
+        }
+
         let mut app = Box::new(AppWindow {
             hwnd,
             started_at: now,
@@ -415,6 +737,13 @@ pub fn create_and_show_notch() -> Result<HWND> {
             last_battery: query_battery_status(),
             last_hover_dip: None,
             last_volume_overlay: None,
+            ai_config,
+            ai_state: AiNotchState::Idle,
+            ai_status: "Ready (Ctrl+Space)".to_string(),
+            widgets: WidgetManager::new(hwnd),
+            agent: AgentCoordinator::new(),
+            voice: VoiceController::new(),
+            direct_listen_until: None,
         });
 
         app.tick();
@@ -557,6 +886,65 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_AI_TRIGGER {
+                app.open_ai_prompt();
+                app.tick();
+            }
+            LRESULT(0)
+        }
+        WM_AI_SAVE_KEY => {
+            if let Some(raw) = take_submitted_api_key() {
+                let secret = SecretKey::new(raw);
+                match app.ai_config.set_api_key(&secret) {
+                    Ok(preset) if app.ai_config.save().is_ok() => {
+                        app.voice.update_config(app.ai_config.clone());
+                        app.ai_status = format!("Saved {} key (DPAPI)", preset.label());
+                        app.open_ai_prompt();
+                    }
+                    _ => {
+                        app.ai_status = "Failed to save API key".to_string();
+                    }
+                }
+                app.ui_dirty = true;
+                app.tick();
+            }
+            LRESULT(0)
+        }
+        WM_AI_SUBMIT_PROMPT => {
+            if let Some(prompt) = take_submitted_prompt() {
+                app.dispatch_text_prompt(prompt);
+                app.tick();
+            }
+            LRESULT(0)
+        }
+        WM_AI_STOP_REQUESTED => {
+            app.voice.stop_all();
+            app.direct_listen_until = None;
+            app.agent.set_keep_cursor_visible(false);
+            app.agent.request_stop();
+            app.agent.clear_history();
+            app.agent.session_active_cursor_sync(false);
+            app.ai_state = AiNotchState::Idle;
+            app.ai_status = "Stopped".to_string();
+            app.ui_dirty = true;
+            app.tick();
+            LRESULT(0)
+        }
+        WM_AI_CONFIRM_DECISION => {
+            app.agent.submit_confirm(wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_AI_AGENT_EVENT => {
+            app.process_agent_events();
+            app.tick();
+            LRESULT(0)
+        }
+        WM_AI_SPEECH_EVENT => {
+            app.process_speech_events();
+            app.tick();
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             app.handle_left_click(lparam);
             LRESULT(0)
@@ -652,6 +1040,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            app.voice.stop_all();
+            app.agent.request_stop();
+            let _ = UnregisterHotKey(hwnd, HOTKEY_AI_TRIGGER);
             if let Some(dock) = app.dock_hwnd.take() {
                 let _ = DestroyWindow(dock);
             }
