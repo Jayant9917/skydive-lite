@@ -45,7 +45,7 @@ pub enum GuiAction {
         url: String,
     },
     ClickElement {
-        id: usize,
+        id: Option<usize>,
         #[serde(default)]
         double: bool,
         #[serde(default)]
@@ -145,12 +145,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                     },
                                     "app": { "type": "string" },
                                     "url": { "type": "string" },
-                                    "id": { "type": "integer" },
-                                    "x": { "type": "number" },
-                                    "y": { "type": "number" },
+                                    "id": { "type": "integer", "description": "For click_element, use the ID from the current UI Automation list." },
+                                    "x": { "type": "number", "description": "Horizontal position normalized to 0–1000 across the full observed monitor image, not image pixels." },
+                                    "y": { "type": "number", "description": "Vertical position normalized to 0–1000 across the full observed monitor image, not image pixels." },
                                     "button": { "type": "string", "enum": ["left", "right"] },
                                     "double": { "type": "boolean" },
-                                    "target_label": { "type": "string" },
+                                    "target_label": { "type": "string", "description": "For click_element without an ID, use an exact, unique name from the current UI Automation list." },
                                     "is_text_input": { "type": "boolean" },
                                     "delta": { "type": "integer" },
                                     "text": { "type": "string" },
@@ -421,12 +421,24 @@ where
                 target_label,
                 is_text_input,
             } => {
-                let Some(t) = resolve_uia_target(targets, *id) else {
+                let target = if let Some(id) = id {
+                    resolve_uia_target(targets, *id)
+                } else {
+                    target_label.as_deref().and_then(|label| {
+                        let label = label.trim();
+                        let mut matches = targets.iter().filter(|target| {
+                            !label.is_empty() && target.name.trim().eq_ignore_ascii_case(label)
+                        });
+                        let first = matches.next()?;
+                        matches.next().is_none().then_some(first)
+                    })
+                };
+                let Some(t) = target else {
                     emit(ToolEvent::SetClickThrough(false));
-                    trace.push(format!("error: UIA element [{id}] not found in current screen list"));
+                    trace.push("error: click_element needs a current UIA ID or an exact, unique UIA label".into());
                     return trace.join("; ");
                 };
-                let effective_label = target_label.as_deref().or(Some(t.name.as_str()));
+                let effective_label = Some(t.name.as_str());
                 let effective_input = *is_text_input || t.role == "Edit";
                 if let Err(err) = dispatch_click(
                     t.norm_x,

@@ -25,8 +25,8 @@ impl Drop for TaskbarRestoreOnExit {
     }
 }
 
-fn run() -> Result<()> {
-    let _restore_guard = TaskbarRestoreOnExit;
+fn run(notch_only: bool) -> Result<()> {
+    let _restore_guard = (!notch_only).then(|| TaskbarRestoreOnExit);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -44,8 +44,10 @@ fn run() -> Result<()> {
     }
 
     let notch_hwnd = notch::window::create_and_show_notch()?;
-    let dock_hwnd = dock::window::create_and_show_dock(notch_hwnd)?;
-    notch::window::set_dock_hwnd(notch_hwnd, dock_hwnd);
+    if !notch_only {
+        let dock_hwnd = dock::window::create_and_show_dock(notch_hwnd)?;
+        notch::window::set_dock_hwnd(notch_hwnd, dock_hwnd);
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -60,7 +62,8 @@ fn run() -> Result<()> {
 }
 
 fn main() {
-    if let Err(err) = run() {
+    let notch_only = std::env::args_os().skip(1).any(|arg| arg == "--notch-only");
+    if let Err(err) = run(notch_only) {
         eprintln!("mac-style exited with error: {err:?}");
         std::process::exit(1);
     }

@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ai::agent::{is_local_stop_command, AgentCoordinator, AgentUiEvent};
+use crate::ai::tts::SpeechOutput;
 use crate::ai::speech::{
     contains_wake_word, is_sleep_command, SpeechUiEvent, VoiceController,
 };
@@ -107,6 +108,7 @@ struct AppWindow {
     widgets: WidgetManager,
     agent: AgentCoordinator,
     voice: VoiceController,
+    speech_output: SpeechOutput,
     direct_listen_until: Option<std::time::Instant>,
 }
 
@@ -393,6 +395,7 @@ impl AppWindow {
             }
             UiAction::AiSetKey => self.open_api_key_setup(),
             UiAction::AiStop => {
+                self.speech_output.stop();
                 self.voice.stop_all();
                 self.direct_listen_until = None;
                 self.agent.set_keep_cursor_visible(false);
@@ -429,6 +432,7 @@ impl AppWindow {
         }
         self.direct_listen_until = Some(Instant::now() + std::time::Duration::from_secs(30));
         self.ai_state = AiNotchState::Armed;
+        crate::ai::tts::prewarm();
         self.ai_status = "Armed — speak now...".to_string();
         self.ui_dirty = true;
         self.agent.set_keep_cursor_visible(true);
@@ -474,8 +478,9 @@ impl AppWindow {
                         self.ui_dirty = true;
                     }
                 }
-                SpeechUiEvent::Transcript(text) => {
+                SpeechUiEvent::Transcript(text, trace) => {
                     if is_sleep_command(&text) {
+                        self.speech_output.stop();
                         self.voice.stop_all();
                         self.direct_listen_until = None;
                         self.agent.set_keep_cursor_visible(false);
@@ -489,6 +494,7 @@ impl AppWindow {
                         continue;
                     }
                     if is_local_stop_command(&text) {
+                        self.speech_output.stop();
                         self.agent.request_stop();
                         self.ai_state = AiNotchState::Armed;
                         self.ai_status = "Task stopped (still listening for 'Neo')".to_string();
@@ -520,7 +526,7 @@ impl AppWindow {
                         self.direct_listen_until =
                             Some(Instant::now() + std::time::Duration::from_secs(30));
                         self.ai_status = format!("Heard: {text}");
-                        self.dispatch_text_prompt(text);
+                        self.dispatch_text_prompt(text, trace);
                     } else {
                         eprintln!(
                             "[Neo][Speech] Ignored (direct window expired — start with 'Neo ...' or press Ctrl+Space): \"{text}\""
@@ -542,22 +548,25 @@ impl AppWindow {
         }
     }
 
-    fn dispatch_text_prompt(&mut self, prompt: String) {
+    fn dispatch_text_prompt(&mut self, prompt: String, trace: crate::ai::trace::Trace) {
         if !self.ai_config.has_any_key() {
             self.open_api_key_setup();
             return;
         }
         self.widgets.close("prompt");
+        self.speech_output.stop();
+        trace.log("prompt_dispatched", format_args!(""));
         self.agent.run_command(
             self.hwnd,
             WM_AI_AGENT_EVENT,
             self.ai_config.clone(),
             prompt,
+            trace,
         );
     }
 
     fn process_agent_events(&mut self) {
-        for ev in self.agent.drain_events() {
+        for (trace, ev) in self.agent.drain_events() {
             match ev {
                 AgentUiEvent::NotchState(st, label) => {
                     if st == AiNotchState::Idle && self.voice.is_session_active() {
@@ -584,7 +593,17 @@ impl AppWindow {
                     self.widgets.set_capture_excluded(excluded);
                 }
                 AgentUiEvent::Tool(te) => match te {
-                    ToolEvent::UpsertWidget(spec) => self.widgets.upsert(spec),
+                    ToolEvent::UpsertWidget(spec) => {
+                        if matches!(spec.kind, WidgetKind::Reply) {
+                            if let Some(trace) = trace {
+                                trace.log("reply_widget_submitted", format_args!(""));
+                            }
+                            if !self.agent.is_aborted() {
+                                self.speech_output.speak(&spec.text, trace);
+                            }
+                        }
+                        self.widgets.upsert(spec);
+                    }
                     ToolEvent::UpdateWidget {
                         id,
                         text,
@@ -743,6 +762,7 @@ pub fn create_and_show_notch() -> Result<HWND> {
             widgets: WidgetManager::new(hwnd),
             agent: AgentCoordinator::new(),
             voice: VoiceController::new(),
+            speech_output: SpeechOutput::default(),
             direct_listen_until: None,
         });
 
@@ -888,7 +908,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_AI_TRIGGER {
-                app.open_ai_prompt();
+                if crate::ai::tts::is_playing() {
+                    app.speech_output.stop();
+                } else {
+                    app.open_ai_prompt();
+                }
                 app.tick();
             }
             LRESULT(0)
@@ -913,12 +937,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_AI_SUBMIT_PROMPT => {
             if let Some(prompt) = take_submitted_prompt() {
-                app.dispatch_text_prompt(prompt);
+                app.dispatch_text_prompt(prompt, crate::ai::trace::Trace::new(Instant::now()));
                 app.tick();
             }
             LRESULT(0)
         }
         WM_AI_STOP_REQUESTED => {
+            app.speech_output.stop();
             app.voice.stop_all();
             app.direct_listen_until = None;
             app.agent.set_keep_cursor_visible(false);

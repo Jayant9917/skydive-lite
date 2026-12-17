@@ -173,12 +173,21 @@ pub struct ChatRequest<'a> {
 pub struct LlmReply {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TokenUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiResponse {
     choices: Option<Vec<ApiChoice>>,
     error: Option<ApiError>,
+    usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,9 +270,13 @@ impl LlmClient {
             api_key.expose()
         );
 
-        let resp_bytes = self.request_with_retry("POST", endpoint_url, &headers, &body)?;
-        let resp_str = String::from_utf8_lossy(&resp_bytes);
-        parse_chat_response(&resp_str)
+        let started = std::time::Instant::now();
+        let reply = self
+            .request_with_retry("POST", endpoint_url, &headers, &body)
+            .and_then(|bytes| parse_chat_response(&String::from_utf8_lossy(&bytes)));
+        let usage = reply.as_ref().ok().and_then(|reply| reply.usage.as_ref());
+        log_model_usage("chat", endpoint_url, req.model, started, reply.is_ok(), usage);
+        reply
     }
 
     pub fn list_models(&self, chat_endpoint: &str, api_key: &SecretKey) -> Result<Vec<String>, String> {
@@ -322,6 +335,8 @@ impl LlmClient {
             "Authorization: Bearer {}\r\nContent-Type: application/json\r\nHTTP-Referer: https://github.com/Raj-nandan/mac-style\r\nX-Title: mac-style\r\n",
             api_key.expose()
         );
+        let started = std::time::Instant::now();
+        super::trace::log("stt_model_attempt", format_args!("model={model:?} route=openrouter_audio"));
         let (status, _, resp_bytes) = self.request_once("POST", chat_endpoint, &headers, &body)?;
         if !(200..300).contains(&status) {
             let snippet: String = String::from_utf8_lossy(&resp_bytes).chars().take(240).collect();
@@ -329,6 +344,7 @@ impl LlmClient {
         }
         let resp_str = String::from_utf8_lossy(&resp_bytes);
         let parsed = parse_chat_response(&resp_str)?;
+        log_model_usage("stt", chat_endpoint, model, started, true, parsed.usage.as_ref());
         Ok(parsed
             .text
             .trim()
@@ -357,6 +373,7 @@ impl LlmClient {
             api_key.expose()
         );
 
+        super::trace::log("stt_model_attempt", format_args!("model={model:?} route=groq_audio"));
         let (status, _, resp_bytes) = self.request_once("POST", endpoint_url, &headers, &body)?;
         if !(200..300).contains(&status) {
             let snippet: String = String::from_utf8_lossy(&resp_bytes).chars().take(240).collect();
@@ -411,6 +428,26 @@ impl LlmClient {
     }
 
     fn request_once(
+        &self,
+        verb: &str,
+        url: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> Result<(u32, String, Vec<u8>), String> {
+        let attempt = super::trace::http_attempt();
+        let started = std::time::Instant::now();
+        let result = self.request_once_inner(verb, url, headers, body);
+        if let Some(attempt) = attempt {
+            let status = result.as_ref().ok().map(|(status, _, _)| *status);
+            super::trace::log("http_attempt", format_args!(
+                "attempt={attempt} provider={} method={verb} status={status:?} duration_ms={}",
+                trace_provider(url), started.elapsed().as_millis()
+            ));
+        }
+        result
+    }
+
+    fn request_once_inner(
         &self,
         verb: &str,
         url: &str,
@@ -696,6 +733,32 @@ pub fn parse_free_audio_models_response(raw_json: &str) -> Result<Vec<String>, S
     Ok(out)
 }
 
+fn trace_provider(url: &str) -> &'static str {
+    match crack_https_url(url).ok().as_ref().map(|url| url.host.as_str()) {
+        Some("api.groq.com") => "groq",
+        Some("openrouter.ai") => "openrouter",
+        _ => "custom",
+    }
+}
+
+fn log_model_usage(
+    kind: &str,
+    url: &str,
+    model: &str,
+    started: std::time::Instant,
+    ok: bool,
+    usage: Option<&TokenUsage>,
+) {
+    super::trace::log("model_finished", format_args!(
+        "kind={kind} provider={} model={model:?} ok={ok} duration_ms={} input_tokens={:?} output_tokens={:?} total_tokens={:?}",
+        trace_provider(url),
+        started.elapsed().as_millis(),
+        usage.and_then(|usage| usage.prompt_tokens),
+        usage.and_then(|usage| usage.completion_tokens),
+        usage.and_then(|usage| usage.total_tokens),
+    ));
+}
+
 pub fn parse_chat_response(raw_json: &str) -> Result<LlmReply, String> {
     let parsed: ApiResponse =
         serde_json::from_str(raw_json).map_err(|e| format!("response json parse: {e}"))?;
@@ -718,6 +781,7 @@ pub fn parse_chat_response(raw_json: &str) -> Result<LlmReply, String> {
             return Ok(LlmReply {
                 text,
                 tool_calls: calls,
+                usage: parsed.usage,
             });
         }
     }
@@ -727,12 +791,14 @@ pub fn parse_chat_response(raw_json: &str) -> Result<LlmReply, String> {
         return Ok(LlmReply {
             text: String::new(),
             tool_calls: vec![call],
+            usage: parsed.usage,
         });
     }
 
     Ok(LlmReply {
         text,
         tool_calls: Vec::new(),
+        usage: parsed.usage,
     })
 }
 
@@ -767,6 +833,22 @@ fn extract_inline_tool_call(text: &str) -> Option<ToolCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_optional_provider_usage_on_text_and_tool_replies() {
+        let text = parse_chat_response(
+            r#"{"choices":[{"message":{"content":"hello"}}]}"#,
+        ).unwrap();
+        assert!(text.usage.is_none());
+
+        let tool = parse_chat_response(
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"test","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"total_tokens":12}}"#,
+        ).unwrap();
+        let usage = tool.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(10));
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.total_tokens, Some(12));
+    }
 
     #[test]
     fn parses_structured_tool_call() {

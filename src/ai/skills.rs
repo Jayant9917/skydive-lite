@@ -147,6 +147,12 @@ pub fn parse_local_reflex(raw: &str) -> Option<ReflexIntent> {
     for prefix in ["open ", "launch ", "start "] {
         if let Some(rest) = norm.strip_prefix(prefix) {
             let app = rest.trim();
+            let app = app.strip_suffix(" in my local pc").unwrap_or(app);
+            let app = match app {
+                "vscode" | "vs code" | "v s code" | "virtual studio code" => "visual studio code",
+                "braid" | "brave browser" => "brave",
+                _ => app,
+            };
             if !app.is_empty() && app.split_whitespace().count() <= 3 {
                 return Some(ReflexIntent::OpenAppViaStart(app.to_string()));
             }
@@ -183,10 +189,41 @@ fn send_single_vk(vk: VIRTUAL_KEY) {
     }
 }
 
-/// Visually opens Windows Start Menu, types the app name, and hits Enter like a human.
+/// Launches known apps directly and uses Start search for other app names.
 pub fn execute_open_app_via_start(app_name: &str, abort: &Arc<AtomicBool>) -> String {
+    if abort.load(Ordering::SeqCst) {
+        return "aborted.".into();
+    }
     if is_foreground_elevated() {
         return "blocked: foreground window is elevated (Admin/UAC).".into();
+    }
+    let normalized = app_name.trim().to_ascii_lowercase();
+    let direct_launch = match normalized.as_str() {
+        "visual studio code" => Some(("Visual Studio Code", [
+            ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
+            ("ProgramFiles", r"Microsoft VS Code\Code.exe"),
+            ("ProgramFiles(x86)", r"Microsoft VS Code\Code.exe"),
+        ])),
+        "brave" | "brave browser" => Some(("Brave", [
+            ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("ProgramFiles(x86)", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ])),
+        _ => None,
+    };
+    if let Some((name, locations)) = direct_launch {
+        for (variable, executable) in locations {
+            if let Some(root) = std::env::var_os(variable) {
+                let path = std::path::PathBuf::from(root).join(executable);
+                if path.is_file() {
+                    return match std::process::Command::new(path).spawn() {
+                        Ok(_) => format!("Started {name}."),
+                        Err(err) => format!("Could not start {name}: {err}"),
+                    };
+                }
+            }
+        }
+        return format!("Could not find {name} in the standard install locations.");
     }
     let before_title = foreground_window_title();
     send_single_vk(VK_LWIN);
@@ -356,6 +393,31 @@ pub fn execute_window_or_input_reflex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_brave_transcripts_as_local_browser_launches() {
+        for phrase in ["Open Brave", "Open Braid.", "Launch Brave browser"] {
+            assert_eq!(
+                parse_local_reflex(phrase),
+                Some(ReflexIntent::OpenAppViaStart("brave".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_common_vs_code_transcripts() {
+        for phrase in [
+            "Open VS Code",
+            "Open VSCode",
+            "Open Virtual Studio Code.",
+            "Open Virtual Studio Code in my local PC.",
+        ] {
+            assert_eq!(
+                parse_local_reflex(phrase),
+                Some(ReflexIntent::OpenAppViaStart("visual studio code".into()))
+            );
+        }
+    }
 
     #[test]
     fn recognizes_single_step_reflexes_and_leaves_compound_tasks_for_llm() {

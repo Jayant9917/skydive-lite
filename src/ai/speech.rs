@@ -31,16 +31,16 @@ const CHUNK_SAMPLES: usize = 800; // 50ms chunks at 16 kHz
 const PREROLL_MAX_SAMPLES: usize = 12_800; // 0.8s at 16 kHz
 const MIN_VAD_RMS_THRESHOLD: f32 = 0.018;
 const WHISPER_EN_PROMPT: &str =
-    "Agent name: Neo. English Windows desktop commands for Chrome, YouTube, Explorer, VS Code.";
+    "Agent name: Neo. English Windows desktop commands for Brave browser, Chrome, YouTube Music, Explorer, Visual Studio Code (VS Code).";
 const WHISPER_MULTI_PROMPT: &str =
-    "Agent name: Neo. Mixed-language desktop voice command; apps: Chrome, YouTube, Explorer, VS Code.";
+    "Agent name: Neo. Mixed-language desktop voice command; apps: Brave browser, Chrome, YouTube Music, Explorer, VS Code.";
 
 #[derive(Debug, Clone)]
 pub enum SpeechUiEvent {
     ListeningStarted,
     Level(f32),
     ListeningEnded,
-    Transcript(String),
+    Transcript(String, super::trace::Trace),
     Error(String),
 }
 
@@ -291,6 +291,8 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
         let mut voiced_chunks = 0u32;
         let mut warmup_chunks = 4u32;
         let mut speech_started = false;
+        let mut playback_utterance = false;
+        let voice_barge_in = std::env::var_os("NEO_VOICE_BARGE_IN").is_some_and(|v| v == "1");
         let mut speech_started_at = Instant::now();
         let mut last_voice_at = Instant::now();
         let mut last_level_at = Instant::now();
@@ -300,6 +302,16 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
         let mut groq_model_cooldowns: HashMap<String, Instant> = HashMap::new();
         let mut or_audio_cooldown_until: Option<Instant> = None;
         let mut cached_or_audio_models: Option<Vec<String>> = None;
+        let silence_override = std::env::var("NEO_VAD_SILENCE_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|value| value.clamp(350, 2000));
+        let whisper_override = std::env::var("NEO_WHISPER_MODEL")
+            .ok()
+            .filter(|value| matches!(value.as_str(), "whisper-large-v3" | "whisper-large-v3-turbo"));
+        eprintln!(
+            "[Neo][Mic] Overrides | silence_ms={silence_override:?} whisper_model={whisper_override:?}"
+        );
 
         while vc.session_active.load(Ordering::SeqCst) {
             let cfg_check = vc
@@ -312,6 +324,22 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
             for i in 0..3 {
                 if (hdrs[i].dwFlags & WHDR_DONE) != 0 {
                     any_done = true;
+                    let playing = super::tts::is_playing();
+                    if playing && !voice_barge_in {
+                        if speech_started {
+                            vc.emit(owner, notify_msg, SpeechUiEvent::ListeningEnded);
+                        }
+                        speech_started = false;
+                        consecutive_voiced = 0;
+                        voiced_chunks = 0;
+                        captured.clear();
+                        preroll.drain_all();
+                        hdrs[i].dwFlags &= !WHDR_DONE;
+                        hdrs[i].dwBytesRecorded = 0;
+                        let _ = waveInAddBuffer(hwi, &mut hdrs[i], size_of::<WAVEHDR>() as u32);
+                        continue;
+                    }
+                    playback_utterance |= playing;
                     let sample_count = (hdrs[i].dwBytesRecorded as usize / 2).min(CHUNK_SAMPLES);
                     let chunk = &bufs[i][..sample_count];
                     let rms = compute_rms_norm(chunk);
@@ -376,7 +404,11 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                             vc.emit(owner, notify_msg, SpeechUiEvent::Level(rms));
                         }
 
-                        let silence_ms = cfg_check.vad_silence_ms.clamp(350, 2000);
+                        let silence_ms = if playback_utterance {
+                            350
+                        } else {
+                            silence_override.unwrap_or(cfg_check.vad_silence_ms.clamp(350, 2000))
+                        };
                         let done_silence = last_voice_at.elapsed() >= Duration::from_millis(silence_ms);
                         let hit_max_len = speech_started_at.elapsed() >= Duration::from_secs(12);
                         if done_silence || hit_max_len {
@@ -386,9 +418,13 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                                 voiced_chunks >= 3 && captured.len() >= (SAMPLE_RATE as usize / 4);
                             let total_voiced = voiced_chunks;
                             voiced_chunks = 0;
+                            let stop_only = std::mem::take(&mut playback_utterance);
                             vc.emit(owner, notify_msg, SpeechUiEvent::ListeningEnded);
 
                             if enough_speech {
+                                let trace = super::trace::Trace::new(speech_started_at);
+                                trace.log("speech_endpoint", format_args!("samples={} voiced_chunks={total_voiced} silence_ms={}", captured.len(), last_voice_at.elapsed().as_millis()));
+                                let _trace = trace.enter("transcription_finished");
                                 let dur_s = captured.len() as f32 / SAMPLE_RATE as f32;
                                 let pcm_upload = std::mem::take(&mut captured);
                                 let wav = encode_pcm16_to_wav(&pcm_upload, SAMPLE_RATE);
@@ -399,13 +435,17 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                                 match transcribe_with_fallback(
                                     client.as_ref(),
                                     &cfg_check,
+                                    whisper_override.as_deref(),
                                     &wav,
                                     &mut groq_model_cooldowns,
                                     &mut or_audio_cooldown_until,
                                     &mut cached_or_audio_models,
                                 ) {
                                     Ok((engine, text)) => {
-                                        if is_whisper_noise_hallucination(
+                                        trace.log("transcription_result", format_args!("ok=true engine={engine:?}"));
+                                        if stop_only && !super::agent::is_local_stop_command(&text) {
+                                            eprintln!("[Neo][STT] Ignored non-stop speech captured during playback.");
+                                        } else if is_whisper_noise_hallucination(
                                             &text,
                                             &cfg_check.speech_language,
                                         ) {
@@ -417,11 +457,12 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                                             vc.emit(
                                                 owner,
                                                 notify_msg,
-                                                SpeechUiEvent::Transcript(text),
+                                                SpeechUiEvent::Transcript(text, trace),
                                             );
                                         }
                                     }
                                     Err(err) => {
+                                        trace.log("transcription_result", format_args!("ok=false"));
                                         eprintln!("[Neo][STT] Transcription failed: {err}");
                                         vc.emit(
                                             owner,
@@ -442,6 +483,9 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                         }
                     }
 
+                    if !speech_started && consecutive_voiced == 0 {
+                        playback_utterance = false;
+                    }
                     hdrs[i].dwFlags &= !WHDR_DONE;
                     hdrs[i].dwBytesRecorded = 0;
                     let _ = waveInAddBuffer(hwi, &mut hdrs[i], size_of::<WAVEHDR>() as u32);
@@ -496,6 +540,7 @@ pub fn parse_groq_cooldown_secs(err: &str) -> u64 {
 fn transcribe_with_fallback(
     client: Option<&LlmClient>,
     cfg: &AiConfig,
+    whisper_override: Option<&str>,
     wav: &[u8],
     groq_model_cooldowns: &mut HashMap<String, Instant>,
     or_audio_cooldown_until: &mut Option<Instant>,
@@ -516,14 +561,17 @@ fn transcribe_with_fallback(
     // Tier 1: Groq Whisper (per-model cooldown so turbo hitting 429 doesn't disable whisper-large-v3).
     let groq_key = cfg.resolve_groq_key();
     if let (Some(c), false) = (client, groq_key.is_empty()) {
-        let mut groq_models = vec![cfg.whisper_model.clone()];
-        if cfg.whisper_model != "whisper-large-v3" {
-            groq_models.push("whisper-large-v3".to_string());
+        let primary = whisper_override.unwrap_or(&cfg.whisper_model);
+        let mut groq_models = vec![primary];
+        if primary != "whisper-large-v3" {
+            groq_models.push("whisper-large-v3");
+        } else if whisper_override.is_some() {
+            groq_models.push("whisper-large-v3-turbo");
         }
         let now = Instant::now();
         for model in groq_models {
             let ready = groq_model_cooldowns
-                .get(&model)
+                .get(model)
                 .map(|until| now >= *until)
                 .unwrap_or(true);
             if !ready {
@@ -533,7 +581,7 @@ fn transcribe_with_fallback(
             match c.transcribe_wav(
                 &cfg.audio_endpoint,
                 &groq_key,
-                &model,
+                model,
                 prompt_hint,
                 lang_opt,
                 wav,
@@ -547,7 +595,7 @@ fn transcribe_with_fallback(
                         break;
                     }
                     let secs = parse_groq_cooldown_secs(&e);
-                    groq_model_cooldowns.insert(model, Instant::now() + Duration::from_secs(secs));
+                    groq_model_cooldowns.insert(model.to_owned(), Instant::now() + Duration::from_secs(secs));
                 }
             }
         }

@@ -39,7 +39,7 @@ pub struct AgentCoordinator {
     pending_steer: Arc<Mutex<Option<String>>>,
     history: Arc<Mutex<VecDeque<(String, String)>>>,
     confirm_pair: Arc<(Mutex<Option<bool>>, Condvar)>,
-    events: Arc<Mutex<VecDeque<AgentUiEvent>>>,
+    events: Arc<Mutex<VecDeque<(Option<super::trace::Trace>, AgentUiEvent)>>>,
 }
 
 impl AgentCoordinator {
@@ -65,6 +65,10 @@ impl AgentCoordinator {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.abort.load(Ordering::SeqCst)
     }
 
     pub fn clear_history(&self) {
@@ -127,7 +131,7 @@ impl AgentCoordinator {
         }
     }
 
-    pub fn drain_events(&self) -> Vec<AgentUiEvent> {
+    pub fn drain_events(&self) -> Vec<(Option<super::trace::Trace>, AgentUiEvent)> {
         if let Ok(mut g) = self.events.lock() {
             g.drain(..).collect()
         } else {
@@ -153,6 +157,7 @@ impl AgentCoordinator {
         notify_msg: u32,
         cfg: AiConfig,
         raw_prompt: String,
+        trace: super::trace::Trace,
     ) {
         let prompt = strip_wake_prefix(&raw_prompt);
         if is_local_stop_command(&prompt) {
@@ -176,6 +181,7 @@ impl AgentCoordinator {
         }
 
         if self.running.swap(true, Ordering::SeqCst) {
+            trace.log("steering_queued", format_args!(""));
             self.steer_mid_task(prompt);
             return;
         }
@@ -189,6 +195,8 @@ impl AgentCoordinator {
 
         let keep_cursor_after = self.keep_cursor_visible();
         std::thread::spawn(move || {
+            let _trace = trace.enter("agent_finished");
+            trace.log("agent_started", format_args!(""));
             let owner = HWND(owner_raw as *mut std::ffi::c_void);
             coord.execute_loop(owner, notify_msg, cfg, prompt);
             coord.running.store(false, Ordering::SeqCst);
@@ -207,7 +215,7 @@ impl AgentCoordinator {
 
     fn push_event(&self, owner: HWND, msg: u32, ev: AgentUiEvent) {
         if let Ok(mut g) = self.events.lock() {
-            g.push_back(ev);
+            g.push_back((super::trace::current(), ev));
         }
         unsafe {
             let _ = PostMessageW(owner, msg, WPARAM(0), LPARAM(0));
@@ -218,6 +226,7 @@ impl AgentCoordinator {
         eprintln!("[Neo][Agent] Prompt: \"{prompt}\"");
         // System 1: Instant zero-LLM-API local reflexes (window, tab, media, widget, Start-Menu launch).
         if let Some(reflex) = parse_local_reflex(&prompt) {
+            super::trace::log("local_route", format_args!(""));
             eprintln!("[Neo][Agent] System-1 reflex matched: {reflex:?}");
             match reflex {
                 ReflexIntent::SwitchSpeechLanguage {
@@ -267,7 +276,9 @@ impl AgentCoordinator {
                             AgentUiEvent::NotchState(AiNotchState::Acting, "Opening...".into()),
                         );
                     }
+                    let started = std::time::Instant::now();
                     if let Some(outcome) = execute_window_or_input_reflex(&other, &self.abort) {
+                        super::trace::log("local_action", format_args!("duration_ms={}", started.elapsed().as_millis()));
                         eprintln!("[Neo][Agent] Reflex result: {outcome}");
                         self.push_history(&prompt, &outcome);
                         self.push_reply(owner, notify_msg, &cfg, outcome);
@@ -331,6 +342,7 @@ impl AgentCoordinator {
                                 "[Neo][Agent] Tool call: {}({})",
                                 call.function.name, call.function.arguments
                             );
+                            let started = std::time::Instant::now();
                             let res = execute_tool_call(
                                 &call.function.name,
                                 &call.function.arguments,
@@ -343,6 +355,7 @@ impl AgentCoordinator {
                                 &mut |ev| self.push_event(owner, notify_msg, AgentUiEvent::Tool(ev)),
                                 &mut |_| false,
                             );
+                            super::trace::log("tool_finished", format_args!("tool={:?} duration_ms={}", call.function.name, started.elapsed().as_millis()));
                             eprintln!("[Neo][Agent] Tool result: {res}");
                             self.push_history(&prompt, &res);
                         }
@@ -423,7 +436,9 @@ impl AgentCoordinator {
             prev_dhash = Some(obs.dhash);
 
             prune_older_screenshots(&mut messages);
-            let uia_lines = obs.targets.len();
+            let actionable_targets = obs.targets.iter()
+                .filter(|target| is_content_target(&target.name))
+                .count();
             let running = if obs.running_apps.is_empty() {
                 "none".to_string()
             } else {
@@ -441,11 +456,16 @@ impl AgentCoordinator {
                     &obs.uia_summary
                 }
             );
-            // Save vision ITPM: use text_model (0 image tokens) when UIA exposes >= 4 controls,
-            // and attach JPEG screenshot when UIA is sparse (e.g. Start menu/desktop/video cards).
-            let use_vision = uia_lines < 4 && !obs.jpeg_data_uri.is_empty();
+            let use_vision = actionable_targets < 4 && !obs.jpeg_data_uri.is_empty();
+            super::trace::log("observation", format_args!(
+                "uia_targets={} content_targets={actionable_targets} screenshot_attached={use_vision}",
+                obs.targets.len()
+            ));
             if use_vision {
-                messages.push(ChatMessage::user_multimodal(ctx_text, obs.jpeg_data_uri));
+                messages.push(ChatMessage::user_multimodal(
+                    format!("{ctx_text}\nFor screenshot clicks, use normalized coordinates from 0 to 1000 across the full image on each axis. The image center is (500,500). Convert from image pixels before calling click."),
+                    obs.jpeg_data_uri,
+                ));
             } else {
                 messages.push(ChatMessage::user_text(ctx_text));
             }
@@ -476,11 +496,7 @@ impl AgentCoordinator {
 
             messages.push(ChatMessage {
                 role: "assistant".into(),
-                content: if reply.text.is_empty() {
-                    None
-                } else {
-                    Some(MessageContent::Text(reply.text.clone()))
-                },
+                content: Some(MessageContent::Text(reply.text.clone())),
                 tool_calls: Some(reply.tool_calls.clone()),
                 tool_call_id: None,
             });
@@ -502,6 +518,7 @@ impl AgentCoordinator {
                     call.function.name,
                     call.function.arguments
                 );
+                let started = std::time::Instant::now();
                 let result = execute_tool_call(
                     &call.function.name,
                     &call.function.arguments,
@@ -514,6 +531,7 @@ impl AgentCoordinator {
                     &mut |ev| self.push_event(owner, notify_msg, AgentUiEvent::Tool(ev)),
                     &mut |reason| self.wait_for_user_confirm(owner, notify_msg, reason),
                 );
+                super::trace::log("tool_finished", format_args!("tool={:?} duration_ms={}", call.function.name, started.elapsed().as_millis()));
                 eprintln!("[Neo][Agent] Tool result: {result}");
                 messages.push(ChatMessage::tool_result(&call.id, result));
             }
@@ -609,6 +627,8 @@ pub fn strip_wake_prefix(raw: &str) -> String {
 }
 
 pub fn is_local_stop_command(text: &str) -> bool {
+    let text = text.trim().trim_matches(|c: char| c.is_ascii_punctuation());
+    let text = strip_wake_prefix(text);
     matches!(
         text.trim().to_ascii_lowercase().as_str(),
         "stop" | "cancel" | "stop neo" | "ruko" | "band karo"
@@ -680,6 +700,16 @@ fn is_non_chat_model(id: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn is_content_target(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "" | "minimize" | "maximize" | "restore" | "close" | "new tab"
+            | "close tab" | "tab search" | "search tabs" | "back" | "forward"
+            | "reload" | "refresh" | "address and search bar"
+    ) && !name.starts_with("new tab (")
 }
 
 fn is_vision_model(id: &str) -> bool {
@@ -791,20 +821,6 @@ fn fetch_cached_models(
     Vec::new()
 }
 
-fn strip_images(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    messages
-        .iter()
-        .map(|m| {
-            let mut cloned = m.clone();
-            if let Some(MessageContent::Parts(_)) = &cloned.content {
-                let txt = cloned.content.as_ref().map(|c| c.as_text()).unwrap_or_default();
-                cloned.content = Some(MessageContent::Text(txt));
-            }
-            cloned
-        })
-        .collect()
-}
-
 fn try_target_chat(
     client: &LlmClient,
     target: &LlmTarget,
@@ -846,15 +862,12 @@ fn try_target_chat(
                 Err(e) => return Err(e),
             }
         }
+        return if last_err.is_empty() {
+            Err(format!("No vision model is available on {} for this screen action.", target.provider.label()))
+        } else {
+            Err(format!("Screen action needs a vision model on {}: {last_err}", target.provider.label()))
+        };
     }
-
-    let stripped_storage;
-    let text_msgs = if prefer_vision {
-        stripped_storage = strip_images(messages);
-        &stripped_storage
-    } else {
-        messages
-    };
 
     let fresh_list = if discovered.is_empty() {
         fetch_cached_models(client, &target.endpoint, &target.api_key, true)
@@ -875,7 +888,7 @@ fn try_target_chat(
     for model in &text_candidates {
         let req = ChatRequest {
             model,
-            messages: text_msgs,
+            messages,
             tools,
             tool_choice: tools.map(|_| "auto"),
             temperature: 0.2,
@@ -940,8 +953,8 @@ fn build_system_prompt(gui_mode: bool, reply_language: &str) -> String {
              Rules:\n\
              1. {lang_rule}\n\
              2. Always use open_app_via_start(app) to open applications through the Windows Start Menu visually.\n\
-             3. Inside browsers, prefer navigate_in_browser(url) for URLs and click_element(id) from the numbered UIA list (fall back to click(x,y) only when an item is missing from UIA). Batch dependent steps cleanly.\n\
-             4. For YouTube requests: open Chrome via Start Menu -> navigate_in_browser('youtube.com') -> click_element on Search input + type_text(query, press_enter=true) -> click_element on the video result.\n\
+             3. Inside browsers, prefer navigate_in_browser(url) for URLs and click_element(id) from the numbered UIA list. Use target_label without an ID only for an exact, unique UIA name. If the requested app is already foreground, do not reopen it. After launching an app or navigating, end the batch and wait for a fresh observation before selecting a UIA target. Use click(x,y) only when a visible screenshot identifies the target reliably.\n\
+             4. For website requests, use the browser the user explicitly names or the current foreground browser. If neither applies, ask which browser to use. Use https://music.youtube.com for YouTube Music and https://www.youtube.com for YouTube. For song or video searches, use the site's search field or search URL, then inspect the results before selecting a match. Never invent a media ID. If the requested page control is absent from UIA, use the provided screenshot if it shows that control clearly. Never ask the user for a UIA list or internal element ID. If you cannot verify the target, say what you could not locate or ask a plain-language question about the intended song or action.\n\
              5. When done, call show_text_widget(id='reply', text='...') with a short confirmation."
         )
     } else {
@@ -955,6 +968,21 @@ fn build_system_prompt(gui_mode: bool, reply_language: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_frame_controls_do_not_count_as_page_targets() {
+        for name in ["Minimize", "Maximize", "Close", "New Tab", "New Tab (Ctrl+T)"] {
+            assert!(!is_content_target(name), "{name}");
+        }
+        assert!(is_content_target("Play Bairan"));
+    }
+
+    #[test]
+    fn recognizes_spoken_stop_without_matching_longer_sentences() {
+        assert!(is_local_stop_command("Stop."));
+        assert!(is_local_stop_command("Neo, stop!"));
+        assert!(!is_local_stop_command("You can stop the server with this command."));
+    }
 
     #[test]
     fn wake_prefix_stripping_handles_variants() {

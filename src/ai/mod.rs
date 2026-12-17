@@ -6,4 +6,6 @@ pub mod observe;
 pub mod skills;
 pub mod speech;
 pub mod tools;
+pub mod trace;
+pub mod tts;
 pub mod widget;
