@@ -1,64 +1,97 @@
-# Mac Style (Notch + Dock + Genie Effect)
+# Mac Style — Notch, Dock & Neo
 
-Pure-Rust Windows desktop companion built directly on native Windows APIs (`windows` crate: Win32, Direct2D, DirectWrite, Direct3D11, and DirectComposition) featuring:
+Mac Style is a native Windows desktop companion written in Rust. It combines an interactive top notch, an optional app dock and GPU-accelerated window animations, and the Neo voice assistant.
 
-- A monochrome Dynamic Island-style **Notch** (pointer-following eyes, idle gestures, hover-to-expand `Media` & `Timer` controls, volume overlay)
-- A Mac-style **Dock** replacing the Windows taskbar (hover magnification, app pinning, UWP/desktop app icon extraction, Wi-Fi & Bluetooth flyouts, Volume & Brightness scroll controls, Show Hidden Icons popup, taskbar safety recovery)
-- GPU-accelerated **Genie Effect** window minimize and restore animations
+- **Notch** — pointer-following eyes, hover expansion, media controls, focus timer, volume indicator, clock, and battery status.
+- **Dock** — app launcher with pinning, hover magnification, desktop and packaged app icons, Windows system shortcuts and optional taskbar replacement.
+- **Genie Effect** — GPU-accelerated window minimize and restore animations.
+- **Neo** — voice commands, local app actions, model-assisted desktop automation, reply widgets, and optional offline Piper speech.
+- **Control Panel** — a dedicated native settings window for managing Neo, providers, voice settings, startup preferences and session diagnostics.
 
 ![Mac Style Notch and Dock](assets/img.png)
 
-## Download & Run (Windows 10 / 11 64-bit)
+The Neo development branch includes the features described here. See [README-NEO.md](README-NEO.md) for the voice pipeline, API keys, Piper installation, controls, diagnostics and current limitations.
 
-1. Go to the [Latest Release](https://github.com/Raj-nandan/mac-style/releases/latest) page and download `mac-style.exe`.
-2. Double-click `mac-style.exe` to launch (it is statically linked with no extra runtime installs required).
-3. On first launch from the web, Windows SmartScreen may prompt *"Windows protected your PC"* — click **More info → Run anyway**.
+## Build and run (Windows 10 / 11, 64-bit)
 
-## Build from Source
+Install:
 
-### Prerequisites (Windows)
+- [Rust](https://rust-lang.org/tools/install/) using the Windows MSVC toolchain.
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio) with the **Desktop development with C++** workload, MSVC x64/x86 tools and a Windows SDK.
 
-- **Visual Studio Build Tools** with the **Desktop development with C++** workload and Windows 10/11 SDK
-- **Rust** (`rustup` / `cargo` / `rustc`)
+Open PowerShell in the directory containing `Cargo.toml`. In the enclosing workspace, that is the `skydive-lite` folder.
 
 ```powershell
-cargo test
-cargo run
+cargo --version
+cargo test --locked
+cargo run --locked -- --notch-only --control-panel
 ```
 
-For a standalone, minimal-footprint release executable (no console window):
+This starts the notch and the Control Panel while keeping the normal Windows taskbar available. To run the desktop companion with its configured startup preferences:
 
 ```powershell
-cargo build --release
-.\target\release\mac-style.exe
+cargo run --locked
 ```
 
-## Project Structure
+| Startup option | Behaviour |
+|---|---|
+| `--notch-only` | Starts the notch and Neo without initializing the dock. |
+| `--control-panel` | Opens the settings window when the application starts. |
+| **Start with notch and Neo only** in Overview | Persists notch-only mode for future launches. |
+
+For an optimized standalone executable:
+
+```powershell
+cargo build --release --locked
+.\target\release\mac-style.exe --notch-only --control-panel
+```
+
+The native desktop features use Windows APIs and require no cloud key. Neo currently needs a configured Groq or OpenRouter key to activate. Optional spoken replies use a separate local Piper installation. The upstream [Mac Style releases](https://github.com/Raj-nandan/mac-style/releases) may represent older versions of the project. Build this branch to use its current Neo and Control Panel features.
+
+## Control Panel
+
+Right-click the Mac Style icon in the Windows notification area and select **Control Panel**.
+
+| Section | Available settings |
+|---|---|
+| Overview | Desktop mode, Neo activity, provider and Piper status, Ctrl+Space registration, session HTTP/token counts, and notch-only startup preference. |
+| AI Configuration | Groq/OpenRouter selection, text and vision model IDs, automatic failover, protected API key entry, and connection testing. |
+| Voice & Neo | Whisper model, speech language, VAD end silence, maximum agent turns, Piper reply toggle, experimental spoken Stop, and destructive-action confirmation. |
+
+Click **Apply settings** to save the form. Use **Save key** separately for provider credentials. Supported settings apply to the running core; startup mode applies at the next launch. Active agent tasks continue with their original configuration. Closing the Control Panel leaves Neo and the notch running.
+
+The panel uses native Win32 controls with a DPI-scaled layout and keyboard navigation. It shares the same Rust core and configuration file as the notch. No separate web server or WebView is required.
+
+## Desktop controls
+
+- **Hover the notch** to expand it and choose Media, Timer or Neo.
+- **Volume changes** show a brief volume or mute indicator in the collapsed notch.
+- **Dock hover and click** provide magnification, app launching and switching, Start, Task View, Downloads, Recycle Bin, hidden tray icons, Wi-Fi/Bluetooth controls, volume and brightness controls, battery and clock.
+- **Dock drag and right-click** support pinning, reordering, closing apps, and recycle-bin actions.
+- **Genie Minimize Effect** can be enabled or disabled from the tray menu.
+- **Tray left-click** toggles notch visibility.
+- **Tray right-click** opens the Control Panel, dock and taskbar preferences, autostart, restoration actions, and Quit.
+- **Ctrl+Space** arms Neo when its global hotkey is registered. While Neo is playing a spoken reply, the hotkey cancels playback. The notch's **Ask Neo** and **Stop** controls remain available.
+
+Mac Style allows one instance per Windows session. Use **Quit** in the tray before restarting or switching builds. If the full dock mode becomes unresponsive, run with `--notch-only` to isolate the dock from Neo. The taskbar guard supports restoration during normal shutdown and recovery from a saved work-area marker on a later launch.
+
+## Project structure
 
 ```text
 src/
-├── main.rs            Entry point, DPI/COM setup, message loop, taskbar exit guard
-├── notch/             Top notch companion (eyes, D2D renderer, expanded UI, media, timer)
-├── dock/              Bottom dock (window, layout/magnification, app & icon loader, tray popup, taskbar guard)
-├── genie/             Genie Effect (S-curve funnel mesh, D3D11 + DirectComposition overlay, window capture cache)
-└── system/            Windows integrations (tray menu, context/fullscreen detector, WASAPI volume, WMI brightness, autostart)
+├── main.rs          Single-instance guard, DPI/COM setup, startup options, message loop
+├── ai/              Speech recognition, agent, local skills, screen targeting, TTS, traces
+├── control_panel/   Native settings window and validated settings changes
+├── notch/           Notch window, renderer, Media, Timer and Neo tabs
+├── dock/            Dock window, layout, app discovery, icons, taskbar recovery
+├── genie/           Window capture, mesh animation, D3D11/DirectComposition overlay
+└── system/          Provider config, DPAPI, tray, context, volume, brightness, autostart
 ```
 
-## Controls
+The main crate uses Rust, the `windows` crate, Serde and Serde JSON with native Win32, Direct2D, DirectWrite, GDI and DirectX APIs. Local state is stored under `%LOCALAPPDATA%\MacStyle`, including encrypted provider configuration and dock pins.
 
-- **Hover the notch**: Expands into the interactive panel (`Media` with album artwork, `Timer`), showing 12-hour local time and battery status
-- **Volume changes**: Briefly shows a monochrome volume/mute indicator in the collapsed notch
-- **Dock hover & click**: Smooth hover magnification, File Explorer & Chrome default pins plus automatic icons for running apps, Start, Task View, Downloads, Recycle Bin, **Show Hidden Icons (`^`)** floating 4-column tray grid, interactive **Wi-Fi** & **Bluetooth** flyout widgets, **Volume** & **Brightness** controllers (scroll wheel to adjust each, click for mixer/display, right-click Volume to mute), **Battery**, and 12-hour Clock/Date
-- **Genie Effect**: Animates windows smoothly into/out of their Dock icon on Dock minimize/restore or external title-bar minimize (can be toggled via **Genie Minimize Effect** in the tray menu)
-- **Dock drag & right-click**: Drag apps/shortcuts onto the Dock to pin, drag any dock app horizontally to smoothly shift and rearrange icons, or right-click to Pin/Unpin, Close App, or Empty Recycle Bin
-- **Taskbar replacement & safety**: Automatically hides the Windows taskbar while the Dock is active and restores it on **Quit**, crash/panic recovery, `Ctrl+C`/console close, logoff, or **Restore Windows Taskbar Now** in the tray menu
-- **Tray left-click**: Show or hide the notch
-- **Tray right-click**: Menu to **Show/Hide Notch**, **Show/Hide Dock**, **Replace Windows Taskbar**, **Auto-hide Dock**, **Genie Minimize Effect**, **Restore Windows Taskbar Now**, **Start with Windows**, or **Quit**
+## Development
 
-## Contributing
+Use `cargo check --locked`, `cargo test --locked` and `cargo build --release --locked` before submitting changes. The current Neo work and verification notes are recorded in the [implementation log](jay%20implemented/implementation-log.md).
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, guidelines, and pull request details.
-
-## License
-
-Licensed under the [MIT License](LICENSE).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and [LICENSE](LICENSE) for the MIT License.

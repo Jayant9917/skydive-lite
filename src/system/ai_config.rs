@@ -122,6 +122,9 @@ pub struct AiConfig {
     pub takeover_px: i32,
     pub default_font_size: f32,
     pub confirm_destructive: bool,
+    pub tts_enabled: bool,
+    pub voice_barge_in: bool,
+    pub start_notch_only: bool,
 }
 
 impl Default for AiConfig {
@@ -156,6 +159,9 @@ impl Default for AiConfig {
             takeover_px: 16,
             default_font_size: 14.0,
             confirm_destructive: true,
+            tts_enabled: true,
+            voice_barge_in: false,
+            start_notch_only: false,
         }
     }
 }

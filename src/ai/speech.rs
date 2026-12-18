@@ -292,7 +292,7 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
         let mut warmup_chunks = 4u32;
         let mut speech_started = false;
         let mut playback_utterance = false;
-        let voice_barge_in = std::env::var_os("NEO_VOICE_BARGE_IN").is_some_and(|v| v == "1");
+        let voice_barge_in_override = std::env::var_os("NEO_VOICE_BARGE_IN").map(|v| v == "1");
         let mut speech_started_at = Instant::now();
         let mut last_voice_at = Instant::now();
         let mut last_level_at = Instant::now();
@@ -325,7 +325,7 @@ fn run_continuous_audio_loop(vc: &VoiceController, owner: HWND, notify_msg: u32)
                 if (hdrs[i].dwFlags & WHDR_DONE) != 0 {
                     any_done = true;
                     let playing = super::tts::is_playing();
-                    if playing && !voice_barge_in {
+                    if playing && !voice_barge_in_override.unwrap_or(cfg_check.voice_barge_in) {
                         if speech_started {
                             vc.emit(owner, notify_msg, SpeechUiEvent::ListeningEnded);
                         }

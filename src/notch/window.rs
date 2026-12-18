@@ -11,7 +11,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, VK_SPACE,
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
@@ -37,6 +37,7 @@ use crate::ai::widget::{
     WM_AI_SUBMIT_PROMPT,
 };
 use crate::dock::taskbar::restore_taskbar;
+use crate::control_panel::{self, Request as PanelRequest, Snapshot as PanelSnapshot, WM_CONTROL_PANEL_REQUEST};
 use crate::dock::window::{
     query_dock_state, WM_DOCK_RESTORE_TASKBAR, WM_DOCK_TOGGLE_AUTOHIDE, WM_DOCK_TOGGLE_GENIE,
     WM_DOCK_TOGGLE_REPLACE, WM_DOCK_TOGGLE_VISIBLE,
@@ -52,7 +53,7 @@ use crate::system::ai_config::{AiConfig, ProviderPreset, SecretKey};
 use crate::system::autostart;
 use crate::system::context::ContextDetector;
 use crate::system::tray::{
-    TrayIcon, TrayMenuState, CMD_QUIT, CMD_RESTORE_TASKBAR, CMD_TOGGLE_AUTOSTART,
+    TrayIcon, TrayMenuState, CMD_CONTROL_PANEL, CMD_QUIT, CMD_RESTORE_TASKBAR, CMD_TOGGLE_AUTOSTART,
     CMD_TOGGLE_DOCK, CMD_TOGGLE_DOCK_AUTOHIDE, CMD_TOGGLE_GENIE, CMD_TOGGLE_NOTCH,
     CMD_TOGGLE_REPLACE_TASKBAR, WM_TRAYICON,
 };
@@ -63,6 +64,19 @@ const FRAME_INTERVAL_MS: u32 = 16; // ~60 fps
 const HOTKEY_AI_TRIGGER: i32 = 1;
 const WM_AI_AGENT_EVENT: u32 = WM_APP + 24;
 const WM_AI_SPEECH_EVENT: u32 = WM_APP + 25;
+
+fn register_neo_hotkey(hwnd: HWND) -> bool {
+    match unsafe { RegisterHotKey(hwnd, HOTKEY_AI_TRIGGER, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32) } {
+        Ok(()) => {
+            eprintln!("[Neo] Ready. Ctrl+Space registered (or use Notch -> Neo -> Ask Neo).");
+            true
+        }
+        Err(err) => {
+            eprintln!("[Neo] Warning: could not register Ctrl+Space: {}. Use Notch -> Neo -> Ask Neo.", err.code());
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MonitorMetrics {
@@ -109,10 +123,55 @@ struct AppWindow {
     agent: AgentCoordinator,
     voice: VoiceController,
     speech_output: SpeechOutput,
+    hotkey_registered: bool,
     direct_listen_until: Option<std::time::Instant>,
 }
 
 impl AppWindow {
+    fn control_panel_snapshot(&self) -> PanelSnapshot {
+        PanelSnapshot {
+            settings: (&self.ai_config).into(),
+            groq_key: !self.ai_config.resolve_groq_key().is_empty(),
+            openrouter_key: !self.ai_config.resolve_openrouter_key().is_empty(),
+            dock_running: self.dock_hwnd.is_some(),
+            voice_active: self.voice.is_session_active(),
+            agent_running: self.agent.is_running(),
+            hotkey_registered: self.hotkey_registered,
+        }
+    }
+
+    fn apply_panel_config(&mut self, config: AiConfig) -> std::result::Result<(), String> {
+        config.save()?;
+        if !config.tts_enabled {
+            self.speech_output.stop();
+        }
+        self.ai_config = config;
+        self.voice.update_config(self.ai_config.clone());
+        self.ui_dirty = true;
+        Ok(())
+    }
+
+    fn handle_panel_request(&mut self, request: PanelRequest) -> std::result::Result<PanelSnapshot, String> {
+        match request {
+            PanelRequest::Read => {}
+            PanelRequest::Apply(settings) => {
+                let next = settings.apply(&self.ai_config)?;
+                self.apply_panel_config(next)?;
+            }
+            PanelRequest::SaveKey(key) => {
+                if !key.expose().starts_with("gsk_") && !key.expose().starts_with("sk-or-") {
+                    return Err("Enter a Groq (gsk_) or OpenRouter (sk-or-) key.".into());
+                }
+                let mut next = self.ai_config.clone();
+                next.set_api_key(&key)?;
+                self.apply_panel_config(next)?;
+            }
+            PanelRequest::Test(provider, sender) => {
+                control_panel::test_provider(&self.ai_config, provider, sender);
+            }
+        }
+        Ok(self.control_panel_snapshot())
+    }
     fn refresh_monitor(&mut self) {
         self.monitor = query_primary_monitor(self.hwnd);
         self.recompute_placement();
@@ -422,6 +481,9 @@ impl AppWindow {
     }
 
     fn open_ai_prompt(&mut self) {
+        if !self.hotkey_registered {
+            self.hotkey_registered = register_neo_hotkey(self.hwnd);
+        }
         if !self.ai_config.has_any_key() {
             eprintln!("[Neo] No API key configured; opening key setup widget.");
             self.open_api_key_setup();
@@ -432,7 +494,9 @@ impl AppWindow {
         }
         self.direct_listen_until = Some(Instant::now() + std::time::Duration::from_secs(30));
         self.ai_state = AiNotchState::Armed;
-        crate::ai::tts::prewarm();
+        if self.ai_config.tts_enabled {
+            crate::ai::tts::prewarm();
+        }
         self.ai_status = "Armed — speak now...".to_string();
         self.ui_dirty = true;
         self.agent.set_keep_cursor_visible(true);
@@ -598,7 +662,7 @@ impl AppWindow {
                             if let Some(trace) = trace {
                                 trace.log("reply_widget_submitted", format_args!(""));
                             }
-                            if !self.agent.is_aborted() {
+                            if self.ai_config.tts_enabled && !self.agent.is_aborted() {
                                 self.speech_output.speak(&spec.text, trace);
                             }
                         }
@@ -727,11 +791,7 @@ pub fn create_and_show_notch() -> Result<HWND> {
 
         let ai_config = AiConfig::load_or_default();
         register_owner_hwnd(hwnd);
-        if RegisterHotKey(hwnd, HOTKEY_AI_TRIGGER, MOD_CONTROL, VK_SPACE.0 as u32).is_err() {
-            eprintln!("[Neo] Warning: RegisterHotKey(Ctrl+Space) failed (already in use by another app). Use Notch -> Neo -> Ask Neo.");
-        } else {
-            eprintln!("[Neo] Ready. Press Ctrl+Space (or Notch -> Neo -> Ask Neo) to start voice listening.");
-        }
+        let hotkey_registered = register_neo_hotkey(hwnd);
 
         let mut app = Box::new(AppWindow {
             hwnd,
@@ -763,6 +823,7 @@ pub fn create_and_show_notch() -> Result<HWND> {
             agent: AgentCoordinator::new(),
             voice: VoiceController::new(),
             speech_output: SpeechOutput::default(),
+            hotkey_registered,
             direct_listen_until: None,
         });
 
@@ -1004,9 +1065,20 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CONTROL_PANEL_REQUEST => {
+            if let Some(request) = control_panel::take_request() {
+                control_panel::respond(app.handle_panel_request(request));
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
+                CMD_CONTROL_PANEL => {
+                    if let Err(err) = control_panel::open(hwnd, app.control_panel_snapshot()) {
+                        eprintln!("Control panel could not open: {err}");
+                    }
+                }
                 CMD_TOGGLE_NOTCH => app.toggle_user_visibility(),
                 CMD_TOGGLE_DOCK => {
                     if let Some(dock) = app.dock_hwnd {

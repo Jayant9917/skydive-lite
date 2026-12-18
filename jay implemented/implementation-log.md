@@ -11,7 +11,7 @@ Set-Location .\skydive-lite
 cargo run --locked -- --notch-only
 ```
 
-The nested folder contains `Cargo.toml`. Use **Neo → Key** to configure a provider, then click **Ask Neo** or press **Ctrl+Space**. Ask a short question to test chat and spoken playback. Use the notch’s **Stop** button or say **“Neo, stop”** while it speaks to test interruption.
+The nested folder contains `Cargo.toml`. Use **Neo → Key** or the Control Panel to configure a provider, then click **Ask Neo** or press **Ctrl+Space**. Ask a short question to test chat and spoken playback. Use the notch’s **Stop** button or Ctrl+Space while it speaks. Spoken Stop during playback must be enabled before testing it with headphones.
 
 ## 1. Notch-only startup
 
@@ -97,6 +97,46 @@ cargo run --locked -- --notch-only
 
 The model override accepts `whisper-large-v3` and `whisper-large-v3-turbo`. The normal settings apply if the overrides are absent. The silence value is clamped to 350–2000 ms and does not change the shorter playback-interruption endpoint. Compare recognition and trace timings before changing defaults. The unit suite passed with these overrides implemented. Live recognition has not been measured.
 
+## 9. Phase 2 — screen targeting and action verification
+
+**Problem.** In the Brave and YouTube Music tests, the agent could hear “click Play” and see a screenshot but still clicked the wrong place. Numeric UI Automation IDs could become stale when a page changed, and a tool result saying “clicked” did not establish that playback started.
+
+- [src/ai/observe.rs](../src/ai/observe.rs) records the observed foreground window handle, monitor rectangle, and actual JPEG dimensions. It checks that focus has not changed during capture. UI Automation traversal now searches up to 12 levels and 60 accepted controls with a 180 ms deadline, giving nested browser controls more opportunity to appear. Capture and quick verification use the same full-resolution screen hash calculation.
+- [src/ai/agent.rs](../src/ai/agent.rs) supplies the actual image dimensions to vision models and removes older images after adding the latest observation. Text-only turns cannot reuse a previous screenshot. Vision-dependent actions still require a vision-capable provider. Failed vision requests cannot silently become text-only coordinate guesses.
+- [src/ai/tools.rs](../src/ai/tools.rs) supports `coordinate_space: "image_pixels"` for clicks measured on the attached image, and retains `"normalized"` as the default. It converts image pixels to the existing normalized coordinate system, rejects invalid coordinates, and checks the foreground window and monitor. Screenshot clicks require a current attached image and a sufficiently similar screen hash. UIA clicks resolve a current ID or exact unique label, then recheck the control's role, name, and approximate location before and after cursor movement. Sensitive or ambiguous targets are rejected. The final click point must hit the observed foreground window.
+- A launch or navigation ends a batch before further dependent actions. A click or other desktop-changing input invalidates the observation for subsequent targeting. Further clicks require a new observation, including across tool calls in one model response. A reply widget requested in the same model turn as desktop actions is deferred until the next observation.
+- [src/ai/input.rs](../src/ai/input.rs) checks that Windows accepted the mouse input, including partial down/up events. The executor waits briefly for the screen to settle, compares the foreground title/window and screen hashes, and reports whether any visible change was detected. This is evidence of a change, and the next observation is required to determine whether the requested action actually succeeded. A small visual change or a delayed action can remain unverified.
+
+**Live test:** Run notch-only mode, bring Brave to the foreground on the Bairan search results, and say “Click the Play button next to Bairan.” Check the observation trace, tool arguments (including coordinate space), and `click_result` trace with actual screen pixels and `screen_changed`. Verify playback visually or through media controls. Repeat with Chrome profile selection and a stale screen (switch windows before the model returns). A vision-capable provider is required when the page controls are absent from UIA. Live browser execution is pending.
+
+## 10. Control Panel — first implementation
+
+Open **Control Panel** from the Mac Style notification-area menu, or launch with:
+
+```powershell
+cargo run --locked -- --notch-only --control-panel
+```
+
+The initial host is a dedicated native Win32 window in [src/control_panel/mod.rs](../src/control_panel/mod.rs). This follows the existing contributor guidance and does not add a WebView or a separate server. A packaged React/TypeScript host is still an architectural option in the Control Panel plan. The native window uses the existing process message loop, and closing it leaves the notch and Neo running.
+
+- **Overview:** reports notch/dock mode, voice session and agent status, primary provider, failover, and Piper file presence. Refresh status on demand without discarding edits. Session diagnostics update traced HTTP attempts and the sum of provider-reported token totals. The numbers reset when the app exits and omit requests outside a task trace or responses that do not report usage.
+- **AI configuration:** select Groq or OpenRouter, edit text and vision model IDs, enable automatic failover, and enter a masked provider API key. The key is sent directly to Rust and encrypted using the existing DPAPI configuration. The panel displays key presence only. Connection tests run in a worker, fetch the chosen provider's model list, and report success or a sanitized failure without switching the active provider or executing desktop actions.
+- **Voice & Neo:** select Whisper turbo or full, English or automatic recognition, VAD silence duration, and maximum agent turns. Enable or disable spoken Piper replies, experimental spoken Stop during playback, and destructive-action confirmations. The microphone remains the Windows default device.
+- **Startup:** the Overview checkbox saves a notch-only startup preference for the next app launch. The explicit `--notch-only` flag still works.
+- **Settings flow:** [src/control_panel/settings.rs](../src/control_panel/settings.rs) validates settings against the current configuration. The same-thread request handler in [src/notch/window.rs](../src/notch/window.rs) saves a configuration copy before applying it to the running core. Existing encrypted keys are preserved. Future agent commands use the updated config, and the voice worker receives updated settings through its existing config channel. Active agent tasks retain their original configuration. Existing environment overrides take precedence, and session-level overrides are read when voice capture starts.
+
+**Verification:** All 70 tests passed and the debug build compiled successfully. A live notch-only startup logged `[MacStyle][ControlPanel] Opened settings window.` and stayed running. The tests cover validated application of settings, preserving stored keys, invalid values, and persistence compatibility. Visual layout, provider connections with your credentials, and saving settings through the interactive window need a Windows desktop check. Automation management, full usage history, privacy controls, additional providers, microphone selection, voice model management, Windows TTS fallback, and the remaining Control Panel sections are future phases.
+
+### Ctrl+Space and duplicate instances
+
+After the panel smoke test, its process was still running, which could reserve Neo's global hotkey for a second launch. The test process was stopped. Mac Style now uses a session-local named mutex to prevent simultaneous instances. The panel's dialog routing only handles keyboard messages belonging to its own window or child controls, so global hotkey messages continue to reach the notch. Hotkey registration suppresses key-repeat events, reports the actual Windows error, and retries when Ask Neo is clicked if registration previously failed. Overview shows the registration status. All 70 tests and the debug build passed; a physical Ctrl+Space press still needs a desktop check.
+
+### Control Panel layout refresh
+
+The settings window now uses a wider DPI-scaled layout, a dark navigation area with a selected-section style, a light content area, separate model-field columns, and a dedicated status and action footer. Text labels and controls have independent bounds, and switching sections hides the old controls before repainting the new page. The native buttons retain keyboard focus and activation behavior.
+
+The debug startup checks each page's actual Windows child-control rectangles, including shared navigation and footer controls, and measures static text against its allocated bounds using the selected font. The latest notch-only smoke run reported zero overlaps and zero label overflows on Overview (17 controls), AI Configuration (30 controls), and Voice & Neo (26 controls). All 70 tests passed. The smoke-test process was closed afterward to release Ctrl+Space. Visual appearance on the user's desktop remains to be checked.
+
 ## Verification record
 
 | Check | Observed result |
@@ -108,7 +148,8 @@ The model override accepts `whisper-large-v3` and `whisper-large-v3-turbo`. The 
 | WAV duration test | Passed for a valid PCM sample and rejected truncated audio. |
 | Spoken Stop checks | The AI test suite passed after the capture change. A separate Stop regression test passed for punctuated and wake-prefixed commands. Live interruption has yet to be confirmed. |
 | Phase 1 instrumentation | All 63 tests passed. The new usage parser test covers absent usage and partially reported usage on a tool reply. Live timing runs are pending. |
+| Phase 2 screen targeting | All 67 tests passed. Regression tests cover image-to-normalized conversion, invalid coordinates, UIA ID changes, moved or ambiguous targets, and old screenshot removal. Live click and playback verification are pending. |
 
 ## Pending work
 
-The Control Panel, persistent conversation memory, usage dashboards and budgets, additional provider integrations, Windows TTS fallback, model-response streaming, and generalized priority interruption are still in the roadmap. This log covers the implementation and verification to date.
+The remaining Control Panel sections, persistent conversation memory, detailed usage dashboards and budgets, additional provider integrations, Windows TTS fallback, model-response streaming, and generalized priority interruption are still in the roadmap. This log covers the implementation and verification to date.

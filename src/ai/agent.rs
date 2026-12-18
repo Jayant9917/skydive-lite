@@ -337,6 +337,7 @@ impl AgentCoordinator {
                         self.push_reply(owner, notify_msg, &cfg, reply.text);
                     } else {
                         let mut dummy_surface = CaptureSurface::default();
+                        let mut no_observation = None;
                         for call in &reply.tool_calls {
                             eprintln!(
                                 "[Neo][Agent] Tool call: {}({})",
@@ -346,8 +347,8 @@ impl AgentCoordinator {
                             let res = execute_tool_call(
                                 &call.function.name,
                                 &call.function.arguments,
-                                windows::Win32::Foundation::RECT::default(),
-                                &[],
+                                &mut no_observation,
+                                false,
                                 cfg.default_font_size,
                                 cfg.confirm_destructive,
                                 &mut dummy_surface,
@@ -435,7 +436,6 @@ impl AgentCoordinator {
             }
             prev_dhash = Some(obs.dhash);
 
-            prune_older_screenshots(&mut messages);
             let actionable_targets = obs.targets.iter()
                 .filter(|target| is_content_target(&target.name))
                 .count();
@@ -463,12 +463,13 @@ impl AgentCoordinator {
             ));
             if use_vision {
                 messages.push(ChatMessage::user_multimodal(
-                    format!("{ctx_text}\nFor screenshot clicks, use normalized coordinates from 0 to 1000 across the full image on each axis. The image center is (500,500). Convert from image pixels before calling click."),
-                    obs.jpeg_data_uri,
+                    format!("{ctx_text}\nScreenshot dimensions: {} x {} pixels. For click, specify coordinate_space=image_pixels if giving coordinates measured on this image, or normalized (0–1000 across each axis) if using fractions. After an action that changes the screen, wait for a new observation. A tool result that says input sent is not proof the intended action succeeded.", obs.image_width, obs.image_height),
+                    obs.jpeg_data_uri.clone(),
                 ));
             } else {
                 messages.push(ChatMessage::user_text(ctx_text));
             }
+            prune_older_screenshots(&mut messages);
 
             self.push_event(
                 owner,
@@ -508,8 +509,17 @@ impl AgentCoordinator {
             );
 
             let mut finished_with_reply = false;
+            let mut observation = Some(&obs);
+            let has_actions = reply.tool_calls.iter().any(|call| call.function.name == "run_actions");
             for call in &reply.tool_calls {
                 if call.function.name == "show_text_widget" {
+                    if has_actions {
+                        messages.push(ChatMessage::tool_result(
+                            &call.id,
+                            "Reply deferred until a fresh observation can verify the action. Inspect the result before claiming success.",
+                        ));
+                        continue;
+                    }
                     finished_with_reply = true;
                 }
                 eprintln!(
@@ -522,8 +532,8 @@ impl AgentCoordinator {
                 let result = execute_tool_call(
                     &call.function.name,
                     &call.function.arguments,
-                    obs.monitor_rect,
-                    &obs.targets,
+                    &mut observation,
+                    use_vision,
                     cfg.default_font_size,
                     cfg.confirm_destructive,
                     &mut surface,
@@ -654,12 +664,9 @@ pub fn needs_gui_loop(prompt: &str) -> bool {
 }
 
 pub fn prune_older_screenshots(messages: &mut [ChatMessage]) {
-    let mut last_img_idx = None;
-    for (i, m) in messages.iter().enumerate() {
-        if matches!(m.content, Some(MessageContent::Parts(_))) {
-            last_img_idx = Some(i);
-        }
-    }
+    let last_img_idx = messages.last()
+        .filter(|message| matches!(message.content, Some(MessageContent::Parts(_))))
+        .map(|_| messages.len() - 1);
     for (i, m) in messages.iter_mut().enumerate() {
         if Some(i) == last_img_idx {
             continue;
@@ -1001,6 +1008,9 @@ mod tests {
         prune_older_screenshots(&mut msgs);
         assert!(matches!(msgs[1].content, Some(MessageContent::Text(_))));
         assert!(matches!(msgs[2].content, Some(MessageContent::Parts(_))));
+        msgs.push(ChatMessage::user_text("turn 3 without screenshot"));
+        prune_older_screenshots(&mut msgs);
+        assert!(matches!(msgs[2].content, Some(MessageContent::Text(_))));
     }
 
     #[test]

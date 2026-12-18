@@ -43,7 +43,10 @@ pub struct UiaTarget {
 
 #[derive(Debug, Clone)]
 pub struct ScreenObservation {
+    pub foreground_hwnd: HWND,
     pub monitor_rect: RECT,
+    pub image_width: u32,
+    pub image_height: u32,
     pub jpeg_data_uri: String,
     pub dhash: u64,
     pub foreground_title: String,
@@ -188,6 +191,7 @@ pub fn is_sensitive_title(title: &str) -> bool {
         "lastpass",
         "credential manager",
         "windows security",
+        "mac style control panel",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -228,12 +232,16 @@ pub fn capture_observation(
     max_width: u32,
     jpeg_quality: u8,
 ) -> Result<ScreenObservation, String> {
+    let foreground_hwnd = unsafe { GetForegroundWindow() };
     let fg_title = foreground_window_title();
     let monitor_rect = foreground_monitor_rect();
 
     if is_sensitive_title(&fg_title) {
         return Ok(ScreenObservation {
+            foreground_hwnd,
             monitor_rect,
+            image_width: 0,
+            image_height: 0,
             jpeg_data_uri: String::new(),
             dhash: 0,
             foreground_title: fg_title,
@@ -277,7 +285,7 @@ pub fn capture_observation(
     };
     let (scaled_w, scaled_h, scaled_bgra) =
         downscale_bgra(raw_slice, mon_w as u32, mon_h as u32, max_width.max(320));
-    let dhash = compute_dhash_bgra(&scaled_bgra, scaled_w, scaled_h);
+    let dhash = compute_dhash_bgra(raw_slice, mon_w as u32, mon_h as u32);
     let jpeg_bytes = encode_bgra_to_jpeg(&scaled_bgra, scaled_w, scaled_h, jpeg_quality)?;
     let jpeg_data_uri = format!("data:image/jpeg;base64,{}", base64_encode(&jpeg_bytes));
     let (uia_summary, targets, uia_password) = query_bounded_uia(monitor_rect);
@@ -285,7 +293,10 @@ pub fn capture_observation(
 
     if uia_password {
         return Ok(ScreenObservation {
+            foreground_hwnd,
             monitor_rect,
+            image_width: 0,
+            image_height: 0,
             jpeg_data_uri: String::new(),
             dhash,
             foreground_title: fg_title,
@@ -296,8 +307,14 @@ pub fn capture_observation(
         });
     }
 
+    if unsafe { GetForegroundWindow() } != foreground_hwnd {
+        return Err("Foreground changed during observation; observe again.".into());
+    }
     Ok(ScreenObservation {
+        foreground_hwnd,
         monitor_rect,
+        image_width: scaled_w,
+        image_height: scaled_h,
         jpeg_data_uri,
         dhash,
         foreground_title: fg_title,
@@ -452,8 +469,8 @@ fn encode_bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, _quality: u8) -> Result<Vec<
     }
 }
 
-fn query_bounded_uia(mon: RECT) -> (String, Vec<UiaTarget>, bool) {
-    let deadline = Instant::now() + Duration::from_millis(85);
+pub fn query_bounded_uia(mon: RECT) -> (String, Vec<UiaTarget>, bool) {
+    let deadline = Instant::now() + Duration::from_millis(180);
     let mon_w = (mon.right - mon.left).max(1) as f32;
     let mon_h = (mon.bottom - mon.top).max(1) as f32;
 
@@ -481,8 +498,8 @@ fn query_bounded_uia(mon: RECT) -> (String, Vec<UiaTarget>, bool) {
                             &walker,
                             &start_el,
                             0,
-                            6,
-                            40,
+                            12,
+                            60,
                             deadline,
                             mon,
                             mon_w,

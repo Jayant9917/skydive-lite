@@ -96,7 +96,7 @@ pub fn is_foreground_elevated() -> bool {
     }
 }
 
-pub fn send_mouse_abs(px: i32, py: i32, extra_flags: u32) {
+pub fn send_mouse_abs(px: i32, py: i32, extra_flags: u32) -> bool {
     let vdesk = VirtualDesktopBounds::query();
     let (ax, ay) = pixel_to_virtual_desktop_abs(px, py, vdesk);
     let flags = MOUSEEVENTF_MOVE
@@ -117,12 +117,14 @@ pub fn send_mouse_abs(px: i32, py: i32, extra_flags: u32) {
         },
     };
     unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        SendInput(&[input], size_of::<INPUT>() as i32) == 1
     }
 }
 
-pub fn send_mouse_button(px: i32, py: i32, right: bool, double: bool) {
-    send_mouse_abs(px, py, 0);
+pub fn send_mouse_button(px: i32, py: i32, right: bool, double: bool) -> bool {
+    if !send_mouse_abs(px, py, 0) {
+        return false;
+    }
     let (down, up) = if right {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
@@ -151,12 +153,19 @@ pub fn send_mouse_button(px: i32, py: i32, right: bool, double: bool) {
             },
         ];
         unsafe {
-            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            let sent = SendInput(&inputs, size_of::<INPUT>() as i32);
+            if sent != 2 {
+                if sent == 1 {
+                    let _ = SendInput(&inputs[1..], size_of::<INPUT>() as i32);
+                }
+                return false;
+            }
         }
         if double {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+    true
 }
 
 pub fn send_scroll(delta: i32) {

@@ -117,7 +117,7 @@ impl Drop for SpeechOutput {
     }
 }
 
-fn start_piper() -> Result<Child, String> {
+fn piper_paths() -> (PathBuf, PathBuf, PathBuf) {
     let home = std::env::var_os("NEO_PIPER_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Piper"));
@@ -126,6 +126,16 @@ fn start_piper() -> Result<Child, String> {
         .unwrap_or_else(|| PathBuf::from("en_US-ljspeech-high.onnx"));
     let model = home.join(model);
     let python = home.join(r".venv\Scripts\python.exe");
+    (home, model, python)
+}
+
+pub fn piper_files_present() -> bool {
+    let (_, model, python) = piper_paths();
+    python.is_file() && model.is_file() && model.with_extension("onnx.json").is_file()
+}
+
+fn start_piper() -> Result<Child, String> {
+    let (home, model, python) = piper_paths();
     if !python.is_file() || !model.is_file() {
         return Err(format!(
             "Piper Python or voice model missing in {}",

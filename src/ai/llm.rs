@@ -749,6 +749,7 @@ fn log_model_usage(
     ok: bool,
     usage: Option<&TokenUsage>,
 ) {
+    super::trace::record_reported_tokens(usage.and_then(|usage| usage.total_tokens));
     super::trace::log("model_finished", format_args!(
         "kind={kind} provider={} model={model:?} ok={ok} duration_ms={} input_tokens={:?} output_tokens={:?} total_tokens={:?}",
         trace_provider(url),

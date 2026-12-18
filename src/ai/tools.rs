@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetCursorPos, GetForegroundWindow, WindowFromPoint, GA_ROOT,
+};
 
 use crate::ai::cursor::{
     eval_bezier_ease, trigger_click_ripple, update_cursor_pos, CursorVisualMode,
@@ -15,7 +17,8 @@ use crate::ai::input::{
 };
 use crate::ai::llm::{ToolDefinition, ToolFunctionDef};
 use crate::ai::observe::{
-    dhash_distance, foreground_window_title, quick_screen_dhash, CaptureSurface, UiaTarget,
+    dhash_distance, foreground_monitor_rect, foreground_window_title, is_sensitive_title,
+    query_bounded_uia, quick_screen_dhash, CaptureSurface, ScreenObservation, UiaTarget,
 };
 use crate::ai::skills::{execute_navigate_in_browser, execute_open_app_via_start};
 use crate::ai::widget::{WidgetAnchor, WidgetKind, WidgetSpec};
@@ -58,6 +61,8 @@ pub enum GuiAction {
         x: f32,
         y: f32,
         #[serde(default)]
+        coordinate_space: CoordinateSpace,
+        #[serde(default)]
         button: Option<String>,
         #[serde(default)]
         double: bool,
@@ -80,6 +85,14 @@ pub enum GuiAction {
     },
     PressKeys { keys: Vec<String> },
     Wait { ms: u64 },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateSpace {
+    #[default]
+    Normalized,
+    ImagePixels,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,8 +159,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                     "app": { "type": "string" },
                                     "url": { "type": "string" },
                                     "id": { "type": "integer", "description": "For click_element, use the ID from the current UI Automation list." },
-                                    "x": { "type": "number", "description": "Horizontal position normalized to 0–1000 across the full observed monitor image, not image pixels." },
-                                    "y": { "type": "number", "description": "Vertical position normalized to 0–1000 across the full observed monitor image, not image pixels." },
+                                    "x": { "type": "number", "description": "Horizontal position in the declared coordinate space (normalized 0–1000 by default)." },
+                                    "y": { "type": "number", "description": "Vertical position in the declared coordinate space (normalized 0–1000 by default)." },
+                                    "coordinate_space": { "type": "string", "enum": ["normalized", "image_pixels"], "description": "For click only: image_pixels means pixels of the exact attached screenshot; normalized uses 0–1000." },
                                     "button": { "type": "string", "enum": ["left", "right"] },
                                     "double": { "type": "boolean" },
                                     "target_label": { "type": "string", "description": "For click_element without an ID, use an exact, unique name from the current UI Automation list." },
@@ -264,11 +278,49 @@ pub fn resolve_uia_target(targets: &[UiaTarget], id: usize) -> Option<&UiaTarget
     targets.iter().find(|t| t.id == id)
 }
 
+fn normalize_click(
+    x: f32,
+    y: f32,
+    space: &CoordinateSpace,
+    width: u32,
+    height: u32,
+) -> Option<(f32, f32)> {
+    let (x, y) = match space {
+        CoordinateSpace::Normalized => (x, y),
+        CoordinateSpace::ImagePixels if width > 0 && height > 0 => {
+            (x / width as f32 * 1000.0, y / height as f32 * 1000.0)
+        }
+        CoordinateSpace::ImagePixels => return None,
+    };
+    (x.is_finite() && y.is_finite() && (0.0..1000.0).contains(&x)
+        && (0.0..1000.0).contains(&y)).then_some((x, y))
+}
+
+fn same_target<'a>(original: &UiaTarget, current: &'a [UiaTarget]) -> Option<&'a UiaTarget> {
+    let mut matches = current.iter().filter(|target| {
+        target.role == original.role
+            && target.name == original.name
+            && (target.norm_x - original.norm_x).abs() <= 25.0
+            && (target.norm_y - original.norm_y).abs() <= 25.0
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn observation_is_current(obs: &ScreenObservation) -> bool {
+    !obs.foreground_hwnd.is_invalid()
+        && unsafe { GetForegroundWindow() } == obs.foreground_hwnd
+        && foreground_monitor_rect() == obs.monitor_rect
+        && foreground_window_title() == obs.foreground_title
+        && !is_sensitive_title(&obs.foreground_title)
+        && !is_foreground_elevated()
+}
+
 pub fn execute_tool_call<F, C>(
     name: &str,
     args_json: &str,
-    mon_rect: RECT,
-    targets: &[UiaTarget],
+    observation: &mut Option<&ScreenObservation>,
+    screenshot_attached: bool,
     default_font_size: f32,
     confirm_destructive: bool,
     surface: &mut CaptureSurface,
@@ -315,13 +367,16 @@ where
             "Cleared all floating widgets.".into()
         }
         "run_actions" => {
+            if observation.is_none() {
+                return "error: desktop actions require a fresh screen observation".into();
+            }
             let Ok(args) = serde_json::from_str::<RunActionsArgs>(args_json) else {
                 return "error: invalid run_actions arguments".into();
             };
             run_gui_batch(
                 &args.steps,
-                mon_rect,
-                targets,
+                observation,
+                screenshot_attached,
                 confirm_destructive,
                 surface,
                 abort,
@@ -341,12 +396,14 @@ fn dispatch_click<F, C>(
     double: bool,
     label: Option<&str>,
     is_text_input: bool,
-    mon_rect: RECT,
+    uia_target: Option<&UiaTarget>,
+    obs: &ScreenObservation,
+    surface: &mut CaptureSurface,
     confirm_destructive: bool,
     abort: &Arc<AtomicBool>,
     emit: &mut F,
     await_confirm: &mut C,
-) -> Result<(), String>
+) -> Result<&'static str, String>
 where
     F: FnMut(ToolEvent),
     C: FnMut(String) -> bool,
@@ -363,7 +420,12 @@ where
             }
         }
     }
-    let (px, py) = norm_to_screen_pixel(x, y, mon_rect);
+    if !observation_is_current(obs) {
+        return Err("error: foreground changed; refresh observation before clicking".into());
+    }
+    let (px, py) = norm_to_screen_pixel(x, y, obs.monitor_rect);
+    let px = px.clamp(obs.monitor_rect.left, obs.monitor_rect.right - 1);
+    let py = py.clamp(obs.monitor_rect.top, obs.monitor_rect.bottom - 1);
     let mode = if is_text_input {
         CursorVisualMode::TextBeam
     } else {
@@ -373,17 +435,54 @@ where
     if abort.load(Ordering::SeqCst) {
         return Err("aborted before click.".into());
     }
+    if !observation_is_current(obs) {
+        return Err("error: foreground changed while moving cursor; observe again".into());
+    }
+    let (_, current_targets, password) = query_bounded_uia(obs.monitor_rect);
+    if password {
+        return Err("error: password input focused before clicking".into());
+    }
+    if let Some(target) = uia_target {
+        let still_at_point = same_target(target, &current_targets).is_some_and(|current| {
+            (current.norm_x - x).abs() <= 5.0 && (current.norm_y - y).abs() <= 5.0
+        });
+        if !still_at_point {
+            return Err("error: UIA target changed while moving cursor; observe again".into());
+        }
+    }
+    let before = quick_screen_dhash(surface);
+    if uia_target.is_none() && !matches!(before, Some(hash) if dhash_distance(hash, obs.dhash) <= 4) {
+        return Err("error: screenshot changed before clicking; observe again".into());
+    }
+    if abort.load(Ordering::SeqCst) || !observation_is_current(obs) {
+        return Err("aborted or foreground changed before click".into());
+    }
+    let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+    if hit.is_invalid() || unsafe { GetAncestor(hit, GA_ROOT) } != obs.foreground_hwnd {
+        return Err("error: click point is outside the observed foreground window or covered; observe again".into());
+    }
     trigger_click_ripple(px, py);
-    send_mouse_button(px, py, right, double);
-    std::thread::sleep(Duration::from_millis(70));
-    Ok(())
+    if !send_mouse_button(px, py, right, double) {
+        return Err("error: Windows did not accept the entire mouse click; action unverified".into());
+    }
+    wait_for_settle(650, surface, abort);
+    let after = quick_screen_dhash(surface);
+    let changed = unsafe { GetForegroundWindow() } != obs.foreground_hwnd
+        || foreground_window_title() != obs.foreground_title
+        || matches!((before, after), (Some(a), Some(b)) if dhash_distance(a, b) > 2);
+    super::trace::log("click_result", format_args!("screen_x={px} screen_y={py} screen_changed={changed}"));
+    Ok(if changed {
+        "input sent; screen changed; inspect next observation to verify requested outcome"
+    } else {
+        "input sent; no visible change detected; requested outcome unverified"
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_gui_batch<F, C>(
     steps: &[GuiAction],
-    mon_rect: RECT,
-    targets: &[UiaTarget],
+    observation: &mut Option<&ScreenObservation>,
+    screenshot_attached: bool,
     confirm_destructive: bool,
     surface: &mut CaptureSurface,
     abort: &Arc<AtomicBool>,
@@ -397,11 +496,19 @@ where
     if is_foreground_elevated() {
         return "blocked: foreground window is elevated (Admin/UAC); cannot send input without admin rights.".into();
     }
+    let Some(initial_observation) = *observation else {
+        return "error: desktop actions require a fresh observation".into();
+    };
+    if !observation_is_current(initial_observation) {
+        *observation = None;
+        return "error: foreground changed; observe again before executing actions".into();
+    }
+    let mon_rect = initial_observation.monitor_rect;
 
     emit(ToolEvent::SetClickThrough(true));
     let mut trace = Vec::new();
 
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         if abort.load(Ordering::SeqCst) {
             emit(ToolEvent::SetClickThrough(false));
             trace.push("aborted".into());
@@ -410,10 +517,20 @@ where
 
         match step {
             GuiAction::OpenAppViaStart { app } => {
+                *observation = None;
                 trace.push(execute_open_app_via_start(app, abort));
+                if index + 1 < steps.len() {
+                    trace.push("remaining steps deferred: observe the launched app first".into());
+                    break;
+                }
             }
             GuiAction::NavigateInBrowser { url } => {
+                *observation = None;
                 trace.push(execute_navigate_in_browser(url, abort));
+                if index + 1 < steps.len() {
+                    trace.push("remaining steps deferred: observe the new page first".into());
+                    break;
+                }
             }
             GuiAction::ClickElement {
                 id,
@@ -421,8 +538,21 @@ where
                 target_label,
                 is_text_input,
             } => {
+                let Some(obs) = observation.take() else {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: target needs a fresh observation after the preceding action".into());
+                    return trace.join("; ");
+                };
+                if !observation_is_current(obs) {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: foreground changed; observe again".into());
+                    return trace.join("; ");
+                }
+                let targets = &obs.targets;
                 let target = if let Some(id) = id {
-                    resolve_uia_target(targets, *id)
+                    resolve_uia_target(targets, *id).filter(|target| {
+                        target_label.as_deref().is_none_or(|label| label.trim().eq_ignore_ascii_case(target.name.trim()))
+                    })
                 } else {
                     target_label.as_deref().and_then(|label| {
                         let label = label.trim();
@@ -438,28 +568,39 @@ where
                     trace.push("error: click_element needs a current UIA ID or an exact, unique UIA label".into());
                     return trace.join("; ");
                 };
+                let (_, current, password) = query_bounded_uia(obs.monitor_rect);
+                let Some(t) = (!password).then(|| same_target(t, &current)).flatten() else {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: UIA target moved, disappeared, became ambiguous, or is sensitive; observe again".into());
+                    return trace.join("; ");
+                };
                 let effective_label = Some(t.name.as_str());
                 let effective_input = *is_text_input || t.role == "Edit";
-                if let Err(err) = dispatch_click(
+                match dispatch_click(
                     t.norm_x,
                     t.norm_y,
                     false,
                     *double,
                     effective_label,
                     effective_input,
-                    mon_rect,
+                    Some(t),
+                    obs,
+                    surface,
                     confirm_destructive,
                     abort,
                     emit,
                     await_confirm,
                 ) {
+                    Ok(outcome) => trace.push(format!("target {} {:?}: {outcome}", t.role, t.name)),
+                    Err(err) => {
                     emit(ToolEvent::SetClickThrough(false));
                     trace.push(err);
                     return trace.join("; ");
+                    }
                 }
-                trace.push(format!("clicked [{}] {} \"{}\"", t.id, t.role, t.name));
             }
             GuiAction::Move { x, y } => {
+                *observation = None;
                 let (px, py) = norm_to_screen_pixel(*x, *y, mon_rect);
                 glide_cursor_to(px, py, CursorVisualMode::Pointer, abort);
                 trace.push(format!("moved to ({x:.0},{y:.0})"));
@@ -467,35 +608,59 @@ where
             GuiAction::Click {
                 x,
                 y,
+                coordinate_space,
                 button,
                 double,
                 target_label,
                 is_text_input,
             } => {
+                let Some(obs) = observation.take() else {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: screenshot click needs a fresh observation".into());
+                    return trace.join("; ");
+                };
+                let Some((x, y)) = normalize_click(*x, *y, coordinate_space, obs.image_width, obs.image_height) else {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: click coordinates outside the declared image space".into());
+                    return trace.join("; ");
+                };
+                if !screenshot_attached || !observation_is_current(obs)
+                    || !matches!(quick_screen_dhash(surface), Some(hash) if dhash_distance(hash, obs.dhash) <= 4)
+                    || query_bounded_uia(obs.monitor_rect).2
+                {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: screenshot unavailable, stale, or sensitive; observe again".into());
+                    return trace.join("; ");
+                }
                 let right = button
                     .as_deref()
                     .map(|b| b.eq_ignore_ascii_case("right"))
                     .unwrap_or(false);
-                if let Err(err) = dispatch_click(
-                    *x,
-                    *y,
+                match dispatch_click(
+                    x,
+                    y,
                     right,
                     *double,
                     target_label.as_deref(),
                     *is_text_input,
-                    mon_rect,
+                    None,
+                    obs,
+                    surface,
                     confirm_destructive,
                     abort,
                     emit,
                     await_confirm,
                 ) {
+                    Ok(outcome) => trace.push(format!("target ({x:.0},{y:.0}): {outcome}")),
+                    Err(err) => {
                     emit(ToolEvent::SetClickThrough(false));
                     trace.push(err);
                     return trace.join("; ");
+                    }
                 }
-                trace.push(format!("clicked ({x:.0},{y:.0})"));
             }
             GuiAction::Scroll { delta, x, y } => {
+                *observation = None;
                 if let (Some(nx), Some(ny)) = (x, y) {
                     let (px, py) = norm_to_screen_pixel(*nx, *ny, mon_rect);
                     glide_cursor_to(px, py, CursorVisualMode::Pointer, abort);
@@ -504,6 +669,15 @@ where
                 trace.push(format!("scrolled {delta}"));
             }
             GuiAction::TypeText { text, press_enter } => {
+                *observation = None;
+                if unsafe { GetForegroundWindow() } != initial_observation.foreground_hwnd
+                    || query_bounded_uia(foreground_monitor_rect()).2
+                    || is_sensitive_title(&foreground_window_title())
+                {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: typing target changed or is sensitive; observe again".into());
+                    return trace.join("; ");
+                }
                 if is_foreground_elevated() {
                     emit(ToolEvent::SetClickThrough(false));
                     return "blocked: elevated window focused before typing.".into();
@@ -512,6 +686,15 @@ where
                 trace.push(format!("typed \"{}\"", text.chars().take(24).collect::<String>()));
             }
             GuiAction::PressKeys { keys } => {
+                *observation = None;
+                if unsafe { GetForegroundWindow() } != initial_observation.foreground_hwnd
+                    || is_sensitive_title(&foreground_window_title())
+                    || query_bounded_uia(foreground_monitor_rect()).2
+                {
+                    emit(ToolEvent::SetClickThrough(false));
+                    trace.push("error: keyboard target changed or is sensitive; observe again".into());
+                    return trace.join("; ");
+                }
                 if confirm_destructive && is_risky_key_combo(keys) {
                     emit(ToolEvent::SetClickThrough(false));
                     let joined = keys.join("+");
@@ -525,6 +708,7 @@ where
                 trace.push(format!("pressed {}", keys.join("+")));
             }
             GuiAction::Wait { ms } => {
+                *observation = None;
                 wait_for_settle((*ms).clamp(100, 4000), surface, abort);
                 trace.push("waited".into());
             }
@@ -594,6 +778,40 @@ fn wait_for_settle(max_ms: u64, surface: &mut CaptureSurface, abort: &Arc<Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_click_coordinates_and_rejects_out_of_bounds() {
+        assert_eq!(
+            normalize_click(600.0, 300.0, &CoordinateSpace::ImagePixels, 1200, 600),
+            Some((500.0, 500.0))
+        );
+        assert_eq!(
+            normalize_click(500.0, 500.0, &CoordinateSpace::Normalized, 1200, 600),
+            Some((500.0, 500.0))
+        );
+        assert!(normalize_click(1200.0, 0.0, &CoordinateSpace::ImagePixels, 1200, 600).is_none());
+        assert!(normalize_click(1001.0, 0.0, &CoordinateSpace::Normalized, 1200, 600).is_none());
+        assert!(normalize_click(f32::NAN, 10.0, &CoordinateSpace::Normalized, 1200, 600).is_none());
+        assert!(normalize_click(1.0, 1.0, &CoordinateSpace::ImagePixels, 0, 0).is_none());
+    }
+
+    #[test]
+    fn revalidates_target_identity_and_location_without_reusing_ids() {
+        let original = UiaTarget {
+            id: 1, role: "Button".into(), name: "Play".into(), norm_x: 700.0, norm_y: 300.0,
+        };
+        let mut relocated = original.clone();
+        relocated.id = 5;
+        relocated.norm_x += 10.0;
+        let mut far = original.clone();
+        far.norm_x = 100.0;
+        let mut wrong = original.clone();
+        wrong.name = "Save".into();
+        let targets = [wrong, far, relocated.clone()];
+        assert_eq!(same_target(&original, &targets).map(|target| target.id), Some(5));
+        assert!(same_target(&original, &targets[..2]).is_none());
+        assert!(same_target(&original, &[relocated.clone(), relocated]).is_none());
+    }
 
     #[test]
     fn guards_risky_shortcuts_and_destructive_labels() {

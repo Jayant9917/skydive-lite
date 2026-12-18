@@ -27,6 +27,7 @@ pub const CMD_TOGGLE_REPLACE_TASKBAR: usize = 1005;
 pub const CMD_TOGGLE_DOCK_AUTOHIDE: usize = 1006;
 pub const CMD_RESTORE_TASKBAR: usize = 1007;
 pub const CMD_TOGGLE_GENIE: usize = 1008;
+pub const CMD_CONTROL_PANEL: usize = 1009;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TrayMenuState {
@@ -81,6 +82,8 @@ impl TrayIcon {
     pub fn show_context_menu(&self, state: TrayMenuState) -> Result<()> {
         unsafe {
             let menu = CreatePopupMenu()?;
+            AppendMenuW(menu, MF_STRING, CMD_CONTROL_PANEL, w!("Control Panel"))?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             let toggle_label = if state.notch_visible {
                 w!("Hide Notch")
             } else {

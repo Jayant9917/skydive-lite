@@ -6,6 +6,26 @@ use std::{
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static TOTAL_HTTP_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static REPORTED_RESPONSES: AtomicU64 = AtomicU64::new(0);
+static REPORTED_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+pub fn usage_snapshot() -> (u64, u64, u64) {
+    (
+        TOTAL_HTTP_ATTEMPTS.load(Ordering::Relaxed),
+        REPORTED_RESPONSES.load(Ordering::Relaxed),
+        REPORTED_TOKENS.load(Ordering::Relaxed),
+    )
+}
+
+pub fn record_reported_tokens(total: Option<u64>) {
+    if current().is_some() {
+        if let Some(total) = total {
+            REPORTED_RESPONSES.fetch_add(1, Ordering::Relaxed);
+            REPORTED_TOKENS.fetch_add(total, Ordering::Relaxed);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Trace {
@@ -81,6 +101,7 @@ pub fn log(stage: &str, details: Arguments<'_>) {
 
 pub fn http_attempt() -> Option<u32> {
     current()?;
+    TOTAL_HTTP_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     Some(HTTP_ATTEMPTS.with(|count| {
         let attempt = count.get() + 1;
         count.set(attempt);

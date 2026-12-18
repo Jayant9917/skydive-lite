@@ -1,111 +1,225 @@
-# Mac Style — Neo AI Voice Assistant (`feat/neo-ai-assistant`)
+# Mac Style — Neo AI Voice Assistant
 
-> [!NOTE]
-> This README documents the standalone **`feat/neo-ai-assistant`** branch, which builds on the [Mac Style](README.md) desktop companion (Notch + Dock + Genie Effect) and is maintained separately from `main`.
+Neo is the voice assistant on the `feat/neo-ai-assistant` branch of [Mac Style](README.md). It combines native Windows microphone capture, a local command parser, Groq/OpenRouter chat, observed desktop actions and offline Piper speech in the existing Rust executable.
 
-Pure-Rust voice-activated Windows desktop assistant built directly on native Windows APIs (`windows` crate: Win32, Direct2D, DirectWrite, WinHTTP, UI Automation, WinMM audio, SAPI5 speech, and DPAPI) with zero WebView or external runtime dependencies.
+## Quick start
 
-## What Neo Adds on This Branch
+Install Rust with the Windows MSVC toolchain and Visual Studio C++ Build Tools and Windows SDK as described in the [project README](README.md). Open PowerShell in `skydive-lite`, where `Cargo.toml` is located.
 
-- **Continuous Voice Activation (`Ctrl+Space` or Notch → `Neo` → `Ask Neo`)**:
-  - 16 kHz mono PCM microphone capture via `waveInOpen` with a `0.8s` pre-roll ring buffer and adaptive RMS VAD (`min = 0.018`).
-  - Wake phrases (`"Neo"`, `"Hey Neo"`, `"Listen Neo"`, `"Ok Neo"`) plus a `30s` direct-listen follow-up window after activation or each completed command, and `"Bye Neo"` / `"Sleep Neo"` to pause voice capture.
-- **3-Tier Speech-to-Text (STT) Fallback**:
-  1. **Groq Whisper**: Primary `whisper-large-v3-turbo` with automatic per-model fallback to `whisper-large-v3` on HTTP `429` and parsed retry cooldowns.
-  2. **OpenRouter Free Audio Models**: Queries `/api/v1/models` for `openrouter/free` or `:free` models advertising `"audio"` in `architecture.input_modalities` and submits WAV via `input_audio` (auto-cools down if credits are required).
-  3. **Windows Offline SAPI5 Dictation**: Uses `SpInprocRecognizer` + `ISpStream::BindToFile` (`LoadDictation`) directly on the captured WAV locally with zero cloud calls.
-- **Dual-Provider LLM Brain (Groq + OpenRouter)**:
-  - Instant provider toggle (`Groq` ↔ `OpenRouter`) right in the expanded Notch `Neo` tab, or by voice (`"use openrouter"`, `"use groq"`).
-  - Automatic failover between Groq and OpenRouter when a provider hits rate limits or unavailable models; OpenRouter discovery strictly filters to `:free` / `openrouter/free` models.
-  - Text-first UI Automation targeting (`click_element(id)`, `navigate_in_browser`) to minimize vision token usage, attaching compressed JPEG screenshots only when fewer than 4 UIA controls are exposed.
-- **Hybrid System-1 Reflexes + System-2 Multi-Step Automation**:
-  - **System-1 (0 LLM API calls)**: Start Menu app launch (`open <app>` / `launch <app>`), window controls (`maximize`, `minimize`, `restore`, `fullscreen`, `close window`, `switch window`), browser navigation (`new tab`, `close tab`, `reopen tab`, `next/prev tab`, `refresh`, `back`), scrolling, media/volume, language mode switching (`"multilingual mode"` / `"english only"`), and widget text sizing.
-  - **System-2 Agent Loop**: Multi-turn UIA + screenshot observation loop (`max_turns = 8`) executing `run_actions`, `open_app_via_start`, `navigate_in_browser`, `show_text_widget`, `update_text_widget`, and `clear_widgets`, with mid-task voice steering (`"Neo ..."`).
-- **Visual Presence & Safety Controls**:
-  - **Notch AI States**: `Idle`, `Armed` (standby cyan dot), `Listening` (animated cyan waveform bars), `Thinking`, `Acting`, `WaitingConfirm`, and `Speaking`.
-  - **AI Virtual Cursor**: Click-through Direct2D overlay cursor animating smoothly across actions while Neo is active.
-  - **Auto-Fading Black/White Widgets**: Floating Direct2D reply cards (`#050505` background, crisp white text) holding for `2.5s` and smoothly fading out unless pinned (`REPLY_HOLD_MS = 2500`, `REPLY_FADE_MS = 380`).
-  - **Safety Guards**: Automatic pause on password/UAC/bank titles, hardware mouse movement (`takeover_px = 16`) and `Esc` abort hooks, confirmation prompts for risky shortcuts/destructive actions, and `WDA_EXCLUDEFROMCAPTURE` masking of Mac Style overlays during observation.
+```powershell
+cargo test --locked
+cargo run --locked -- --notch-only --control-panel
+```
 
-## Architecture Flow
+1. In the Control Panel, open **AI Configuration**.
+2. Enter a Groq key (`gsk_...`) or OpenRouter key (`sk-or-...`) and click **Save key**. Both providers can be configured.
+3. Select your primary provider and enable automatic failover if desired. Click **Apply settings**. Use the provider's test button to check credentials and model-list access.
+4. Press **Ctrl+Space** or select **Neo → Ask Neo** in the notch and speak. Start with “Open Calculator” or “What is Redis? Answer in one sentence.”
+5. Use **Quit** from the notification-area menu before launching another instance.
+
+`--notch-only` starts Neo and the notch without the dock. `--control-panel` opens the settings window on launch. You can also open it later from the Mac Style tray menu. For a release executable, use:
+
+```powershell
+cargo build --release --locked
+.\target\release\mac-style.exe --notch-only --control-panel
+```
+
+Debug mode prints terminal diagnostics. The release build uses the Windows GUI subsystem.
+
+## Architecture
 
 ```mermaid
-flowchart LR
-    Mic["WinMM 16kHz PCM + 0.8s Pre-Roll"] --> VAD["Adaptive RMS VAD"]
-    VAD --> STT["STT Fallback: Groq Whisper -> OpenRouter Audio -> Windows SAPI5"]
-    STT --> Wake["Wake / Direct Window Filter (Ctrl+Space or 'Neo')"]
-    Wake --> S1["System-1 Local Reflexes (0 API calls)"]
-    Wake --> S2["System-2 Agent Loop (UIA + Optional JPEG -> Groq / OpenRouter :free)"]
-    S1 --> Out["Win32 SendInput / Start Menu / Media"]
-    S2 --> Out
-    S2 --> UI["Notch State + AI Virtual Cursor + Auto-Fading Black/White Widget"]
+flowchart TD
+    Mic["Windows default mic · WinMM 16 kHz PCM"] --> VAD["Adaptive VAD + pre-roll"]
+    VAD --> STT["Groq Whisper → OpenRouter audio → Windows SAPI5"]
+    STT --> Filter["Transcript and wake / direct-listen filter"]
+    Filter --> Local["Local skills"]
+    Filter --> Agent["Chat or observed desktop agent"]
+    Agent --> Providers["Groq / OpenRouter chat and vision"]
+    Providers --> Agent
+    Agent --> Observe["UI Automation / GDI screen observation"]
+    Observe --> Agent
+    Agent --> Tools["Validated GUI actions"]
+    Local --> UI["Notch status and reply widget"]
+    Tools --> Agent
+    Agent --> UI
+    UI --> TTS["Piper worker · local synthesis and playback"]
+    Settings["Native Control Panel"] --> Core["Rust settings and DPAPI"]
+    Core --> STT
+    Core --> Agent
+    Core --> TTS
 ```
 
-## Quick Start & API Key Setup
+### Speech input and transcription (STT)
 
-### Prerequisites (Windows 10 / 11 64-bit)
+- WinMM captures 16 kHz mono PCM in 50 ms chunks, with an 800 ms pre-roll buffer. Adaptive RMS voice activity detection (VAD) uses a minimum threshold of 0.018. It identifies sustained speech and waits for a configurable silence interval (default 650 ms) before ending the utterance.
+- Groq Whisper is the primary cloud transcription route. The default model is `whisper-large-v3-turbo`. Per-model fallback and cooldown logic can use `whisper-large-v3` when appropriate. Both models are selectable in the Control Panel.
+- Eligible OpenRouter audio models provide a separate cloud fallback. Neo discovers models advertising audio input and eligible free model IDs, and can fall back to Windows SAPI5 dictation when cloud paths fail or are unavailable.
+- Once armed, Neo accepts direct commands for an initial 30-second window and extends it as commands are handled. Outside that window, use a wake phrase such as “Neo” or “Hey Neo.” Speech is transcribed before the wake filter runs, so microphone audio captured while armed may reach a transcription provider even if a command is later ignored.
+- Speech capture and transcription currently share a worker. The microphone pipeline can wait during a transcription request. Recognition of app names, accents and song titles may require confirmation or another attempt.
 
-- **Visual Studio Build Tools** (`Desktop development with C++` workload and Windows 10/11 SDK)
-- **Rust** (`rustup` / `cargo`)
+### Chat, local skills and desktop automation
 
-### Run with Live Console Diagnostics (`cmd` / PowerShell)
+Neo uses one active desktop task at a time.
 
-Running in debug mode prints live `[Neo]` diagnostics directly to your terminal (`[Neo][Mic]`, `[Neo][STT]`, `[Neo][User]`, `[Neo][Agent]`, `[Neo][Reply]`):
+| Task | Execution |
+|---|---|
+| Recognized local command | The Rust command parser and Windows APIs execute the action without a chat-model request after transcription. |
+| General conversation | The selected provider's configured text model generates a reply. |
+| Observed desktop action | UI Automation supplies numbered controls. When usable content controls are sparse, Neo attaches a screenshot from the observed monitor and uses a vision model. |
+| Missing or rate-limited model | Neo tries eligible models and configured backup provider when automatic failover permits. Vision-dependent requests require a usable vision route. |
+
+The local path includes app launch, window and browser shortcuts, media/volume controls and provider/language switching. Known Brave and Visual Studio Code aliases resolve to their executables in standard installation locations when available. Other app launches use the Start menu path.
+
+The observed agent runs a bounded multi-turn loop (default eight turns). It prefers the current browser unless a different browser is requested. It validates UI Automation targets against current element names, roles, and positions. Screenshot clicks use declared normalized coordinates or image-pixel coordinates with the screenshot's dimensions. Neo checks the foreground window, monitor, and observation freshness before clicking. It checks Windows input results and reports whether the screen changed. Screen change is a signal for further inspection, so the model still needs to verify the intended outcome.
+
+Sensitive foreground windows and password fields, selected dangerous actions, and physical input takeover are checked on the applicable paths. Desktop automation is still under development. A failed click can require a new observation or a user clarification. Rate limits and available model capabilities depend on the account and provider.
+
+## Piper text-to-speech (TTS)
+
+Spoken replies use a locally installed Piper voice. The current implementation starts a background Python process, loads the voice once, and synthesizes sentence-sized segments for Windows playback. Replies remain visible as widgets. No TTS API key is required.
+
+### Optional local setup
+
+You need Python and the Piper runtime with a downloaded voice. The default development location is `C:\Piper`.
 
 ```powershell
-cargo test
-cargo run
+New-Item -ItemType Directory -Path C:\Piper -Force
+Set-Location C:\Piper
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install piper-tts
+.\.venv\Scripts\python.exe -m piper.download_voices en_US-ljspeech-high
+.\.venv\Scripts\python.exe -m piper -m en_US-ljspeech-high -f test.wav -- "Hello, I am Neo."
+Invoke-Item .\test.wav
 ```
 
-For a standalone release executable (windowed subsystem, no console window):
+The application expects these files by default:
+
+```text
+C:\Piper\.venv\Scripts\python.exe
+C:\Piper\en_US-ljspeech-high.onnx
+C:\Piper\en_US-ljspeech-high.onnx.json
+```
+
+Set `NEO_PIPER_DIR` to use another installation directory, and `NEO_PIPER_MODEL` to choose a different ONNX voice file (relative to the Piper directory or an absolute path). Return to the Rust project and enable **Speak replies with local Piper** under **Voice & Neo**.
+
+Piper runs offline after installation. Speech is currently generated before each sentence is played, so long replies can have pauses between sentences. The first reply can wait for model warm-up. Windows TTS fallback, streamed model replies and voice download management remain planned features.
+
+### Interrupting playback
+
+- **Ctrl+Space** during playback cancels speech without waiting for transcription.
+- **Neo → Stop** cancels speech and stops the voice session and agent.
+- By default, microphone frames captured during playback are ignored to avoid sending Neo's own voice back to transcription.
+- With headphones, enable **Listen for spoken Stop during playback** in the Control Panel or set `NEO_VOICE_BARGE_IN=1`. Experimental barge-in accepts recognized stop commands during playback. It still depends on speech detection and transcription and can be affected by microphone echo.
+
+## Control Panel and settings
+
+The native Win32 Control Panel has three pages:
+
+| Page | Controls |
+|---|---|
+| Overview | Refresh runtime status, view traced HTTP attempts and reported tokens since launch, check Ctrl+Space registration, save notch-only startup mode. |
+| AI Configuration | Choose the primary provider, edit model IDs, enable failover, add/replace masked API keys and test connectivity. The OpenRouter settings accept `openrouter/free` or IDs ending in `:free`. |
+| Voice & Neo | Select Whisper and English/automatic speech recognition, configure 350–2000 ms end silence and 1–24 maximum agent turns, enable Piper and spoken Stop, and require confirmation for destructive actions. |
+
+**Apply settings** validates and saves changes through the Rust core. **Save key** stores the input separately with Windows DPAPI. **Reload saved** restores the last saved values. Connection tests fetch the selected provider's model list in a worker and do not switch the active provider.
+
+Settings are stored under `%LOCALAPPDATA%\MacStyle\ai_config.json`. Existing encrypted key slots are preserved when ordinary settings change. Keys are resolved from the saved DPAPI slots first, then from process environment variables `GROQ_API_KEY` and `OPENROUTER_API_KEY` if a saved key is unavailable. You can also add a key through **Neo → Key** in the notch. Closing the panel keeps the app running.
+
+### Environment overrides
+
+Set these in the PowerShell session before launching Neo to experiment without changing saved settings.
+
+| Variable | Effect |
+|---|---|
+| `NEO_WHISPER_MODEL` | Use `whisper-large-v3` or `whisper-large-v3-turbo` for the first Groq STT attempt. |
+| `NEO_VAD_SILENCE_MS` | Override end silence for ordinary speech, clamped to 350–2000 ms. |
+| `NEO_VOICE_BARGE_IN` | Set to `1` for experimental spoken Stop during TTS, or `0` to disable it. |
+| `NEO_PIPER_DIR` | Piper installation directory (default `C:\Piper`). |
+| `NEO_PIPER_MODEL` | Voice model file (default `en_US-ljspeech-high.onnx`). |
+
+Example for comparing transcription quality on a particular microphone:
 
 ```powershell
-cargo build --release
-.\target\release\mac-style.exe
+$env:NEO_WHISPER_MODEL = "whisper-large-v3"
+$env:NEO_VAD_SILENCE_MS = "900"
+cargo run --locked -- --notch-only --control-panel
 ```
 
-### Configuring API Keys
+These voice overrides are read when a capture session starts. Stop and re-arm Neo or restart the app to test a new session configuration. The longer silence can retain a command spoken with pauses, at the cost of additional endpoint latency.
 
-Keys are encrypted per-user with Windows DPAPI and stored in `%LOCALAPPDATA%\MacStyle\ai_config.json`:
-
-1. Hover the Notch → click the **Neo** tab → click **Key** (or press `Ctrl+Space` before any key is saved).
-2. Paste your **Groq** key (`gsk_...`) and/or **OpenRouter** key (`sk-or-...`) and press `Enter` (`Ctrl+V` paste is supported). Keys are routed to separate DPAPI slots by prefix so you can store both and switch freely.
-3. Alternatively, set environment variables `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` before launching.
-
-## Controls & Voice Commands
+## Voice controls
 
 | Trigger | Action |
-| --- | --- |
-| `Ctrl+Space` (or Notch → **Neo** → **Ask Neo**) | Activates Neo (`Armed`), opens virtual cursor, and begins continuous listening (`30s` direct window) |
-| `"Neo ..."` / `"Hey Neo ..."` / `"Listen Neo ..."` | Wakes Neo anytime while active, or steers an in-progress task |
-| `"Stop"` / `"Cancel"` / `Esc` / physical mouse movement | Aborts the current task immediately while keeping listening ready |
-| `"Bye Neo"` / `"Sleep Neo"` / **Neo** → **Stop** button | Stops active tasks, clears session history, hides the AI cursor, and pauses voice capture |
-| **Neo** tab → **Groq** / **OpenRouter** button | Toggles primary LLM provider (with automatic failover if `auto_failover` is enabled) |
+|---|---|
+| Ctrl+Space or Neo → Ask Neo | Arm Neo, or open key setup if no provider key is configured. |
+| “Neo …”, “Hey Neo …” | Invoke a command during an armed session or steer an active task. |
+| “Stop”, “Cancel” | Cancel the active task when the transcript is recognized. |
+| Ctrl+Space while speaking | Stop Piper playback immediately through the hotkey path. |
+| “Neo, stop” during playback | Experimental spoken interruption when enabled. |
+| “Bye Neo”, “Sleep Neo” or Neo → Stop | Stop the voice session and current work. |
+| Physical mouse movement or Esc during observed automation | Request cancellation through the existing takeover hooks. |
+| Neo → Groq / OpenRouter | Switch the chat provider. |
 
-## Project Structure (Branch Additions)
+If Ctrl+Space does not register, the Overview page shows it as unavailable and the terminal reports the Windows error. Quit any existing Mac Style instance and retry. **Ask Neo** remains available and retries registration if it previously failed.
+
+## Debugging and performance
+
+Debug output includes correlated trace lines such as:
+
+```text
+[Neo][Trace id=1] stage=speech_endpoint elapsed_ms=...
+[Neo][Trace id=1] stage=transcription_finished ... duration_ms=... http_attempts=...
+[Neo][Trace id=1] stage=model_finished ... input_tokens=... output_tokens=... total_tokens=...
+[Neo][Trace id=1] stage=observation ... content_targets=... screenshot_attached=...
+[Neo][Trace id=1] stage=click_result ... screen_x=... screen_y=... screen_changed=...
+[Neo][Trace id=1] stage=reply_widget_submitted ...
+[Neo][Trace id=1] stage=first_audio_started ... synthesis_ms=...
+```
+
+Group the lines by request ID to follow speech, agent execution, HTTP attempts, widget submission and the first audio segment. Token fields are optional. `None` means the provider omitted that value. The trace counts HTTP attempts, including relevant retries and model discovery. Local commands can show zero agent HTTP calls even though transcription used the cloud.
+
+The new trace metadata excludes raw audio, screenshots and keys. Older debug logs may contain transcripts, prompts and tool arguments. Share only the relevant redacted logs when reporting issues.
+
+Try these baseline cases separately:
+
+1. “Open Calculator” — local execution.
+2. “What is Redis? Answer in one sentence” — normal chat and speech.
+3. “Open YouTube Music in Brave” or a screen click — observed automation. Check screenshot availability, model selection, coordinate space and the resulting screen change.
+
+If speech is never detected, check the Windows default microphone and input level. If STT is correct but the action fails, look at the agent and tool events. A vision request returning HTTP 429 indicates a provider limit; Neo needs a compatible available vision model when UI Automation cannot expose the target.
+
+## Source files
 
 ```text
 src/
-├── main.rs            Entry point, DPI/COM setup, message loop, taskbar exit guard
+├── main.rs                 Startup options, single-instance guard, Win32 loop
 ├── ai/
-│   ├── agent.rs       System-1/System-2 orchestration, session-only history, Groq/OpenRouter failover
-│   ├── cursor.rs      Click-through Direct2D virtual cursor overlay & Bezier motion
-│   ├── input.rs       VIRTUALDESK SendInput mouse/keyboard & hardware takeover hook
-│   ├── llm.rs         Pooled WinHTTP TLS client, tool-calling parser, input_audio & :free model discovery
-│   ├── observe.rs     DXGI/GDI screen capture, dhash stall check, UI Automation element indexer
-│   ├── skills.rs      Zero-API System-1 desktop/browser/Start-Menu reflexes
-│   ├── speech.rs      WinMM 16 kHz VAD + 3-tier STT (Groq Whisper, OpenRouter Audio, offline SAPI5)
-│   ├── tools.rs       Tool schemas & execution (click_element, navigate_in_browser, run_actions, widgets)
-│   └── widget.rs      Solid-black Direct2D auto-fading reply cards & DPAPI key setup widget
-├── notch/             Notch eyes, Media/Timer tabs + Neo AI tab (Ask Neo, Provider, Key, Stop)
-├── dock/              Bottom Mac-style Dock (taskbar replacement, icon cache, flyouts)
-├── genie/             D3D11 + DirectComposition Genie minimize/restore animations
+│   ├── agent.rs            Local/chat/GUI routing, task loop and provider failover
+│   ├── cursor.rs           Virtual cursor overlay
+│   ├── input.rs            Windows input, click result checks and takeover hooks
+│   ├── llm.rs              WinHTTP, request/response parsing and token usage
+│   ├── observe.rs          GDI screen capture, UI Automation and screen hashes
+│   ├── skills.rs           Deterministic local commands and direct app launch
+│   ├── speech.rs           WinMM, adaptive VAD and STT fallback
+│   ├── tools.rs            Tool schema, target validation and action execution
+│   ├── trace.rs            Correlated timing and session usage counters
+│   ├── tts.rs              Persistent Piper process and interruptible playback
+│   └── widget.rs           Reply, setup and confirmation widgets
+├── control_panel/
+│   ├── mod.rs              Native window, settings requests and provider tests
+│   └── settings.rs         Settings projection and validation
+├── notch/                  Native notch, Neo controls and event dispatch
+├── dock/                   Optional dock and taskbar integration
+├── genie/                  Window animations
 └── system/
-    ├── ai_config.rs   DPAPI-encrypted Groq/OpenRouter config (%LOCALAPPDATA%\MacStyle\ai_config.json)
-    └── ...            Tray menu, fullscreen detector, WASAPI volume, WMI brightness, autostart
+    └── ai_config.rs        Settings, provider targets and DPAPI protection
 ```
 
-## Contributing & License
+## Current status and roadmap
 
-- See [README.md](README.md) for the base Notch + Dock + Genie Effect overview.
-- See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE) (MIT License).
+The current implementation has passed the Rust unit suite, debug compilation and a Control Panel startup/layout smoke test. The three Control Panel pages reported no overlapping controls or overflowing labels in that check. Recognition accuracy, browser action reliability, interactive settings and latency across real desktop workloads remain ongoing verification areas.
+
+Future work includes broader provider support, task-level token/request budgets, concurrent capture and transcription, generalized priority interruption, Windows voice fallback, conversation memory, and additional Control Panel pages for automation, privacy and diagnostics. See the [implementation log](jay%20implemented/implementation-log.md) for the detailed changes and test history.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE) for development guidelines and licensing.
